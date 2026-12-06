@@ -6,7 +6,7 @@
 // pending limit fills, liquidation checks and missed funding settlements,
 // all judged on 1-minute candles per the agreed rules.
 
-import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { defineAction, z, type ActionsModule, type Ctx } from "./runtime";
 import { asc, desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 

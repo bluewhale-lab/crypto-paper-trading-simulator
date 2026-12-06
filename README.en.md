@@ -1,0 +1,99 @@
+# Crypto Paper Trading Simulator · 虚拟币模拟交易所
+
+[中文](README.md) | English
+
+![Version](https://img.shields.io/badge/version-v0.2-blueviolet)
+![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
+![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
+![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
+
+Current version: **v0.2** (standalone edition: runs on your own machine, used from your browser)
+
+A cryptocurrency paper-trading simulator wired to **real market data** with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement. The prices are real, the money is fake, and the rules follow real-exchange conventions.
+
+## Screenshots
+
+| Desktop | Mobile |
+| --- | --- |
+| ![Desktop](docs/screenshot-desktop.png) | ![Mobile](docs/screenshot-mobile.png) |
+
+Dark trading-terminal UI: pair list on the left, candlestick chart in the middle (15m / 1h / 4h / 1d), order panel on the right, and positions / open orders / order history / bills / past rounds along the bottom.
+
+## Run it locally (standalone)
+
+This repository runs on its own: a single Bun process serves the trading API, the web UI, and a settlement job that ticks every 60 seconds. No hosting platform required.
+
+**How it runs: on your own machine.** The server runs on your computer and you use it from your browser. Your account and trading data live only in a local `data.db` file and **never leave your machine** — the only outbound traffic is fetching public market data. Market data is multi-source: Binance is primary, with Bybit and OKX as automatic fallbacks. Note that **Binance is access-restricted in some regions**; if Binance is unreachable where you are, the app automatically switches to a fallback source, which may briefly delay quotes.
+
+Requirements:
+
+- [Bun](https://bun.sh) 1.x (runtime + package manager)
+- Network access to the Binance / Bybit / OKX public market-data APIs
+
+Easiest way (recommended for beginners):
+
+- **Windows**: double-click `start.bat` — it checks for Bun, installs dependencies, starts the server, and opens your browser.
+- **Mac / Linux**: run `./start.sh` (or `bash start.sh`) in the project folder — same flow.
+
+Or the two manual commands:
+
+```bash
+bun install
+bun start
+```
+
+Then open **http://localhost:3000** in your browser (change the port with the `PORT` environment variable).
+
+Notes:
+
+- `bun start` builds the frontend into `dist/` first, then starts the server; `bun run build` only builds.
+- Account data is stored in `data.db` (SQLite) in the project root and the tables are created automatically on first launch. Delete it to start over with a fresh account; override the path with the `DATA_DB` environment variable.
+- Market data and funding rates come from public APIs — no API key needed. All funds are virtual USDT.
+
+## Features
+
+- **12 USDT pairs**: BTC, ETH, SOL, BNB, XRP, DOGE, ADA, AVAX, LINK, LTC, TRX, DOT
+- **Spot**: market / limit orders; limit orders fill on 1-minute-candle touches, can be cancelled, and frozen funds are refunded in full
+- **Perpetuals**: isolated margin per position, 1–20x leverage, long and short, market / limit entries, one-click close
+- **Dynamic liquidation price**: recomputed live from position equity, judged on 1-minute candle highs/lows, settled at the liquidation price, position locked after liquidation
+- **Funding**: real Binance funding rates, settled every 8 hours (UTC 00 / 08 / 16), with missed settlements back-filled automatically
+- **Five-line bills**: every trade is split into gross PnL / fees / slippage cost / funding / net PnL, and the sum of all bills reconciles exactly with the account's total PnL
+- **Round history**: resetting the account archives the finished round (final equity, total PnL, trade count, liquidation count)
+- Auto-refresh while the page is open (60s) plus a manual refresh button, with the market-data timestamp shown on the page
+
+## Trading rules
+
+| Item | Spot | Perpetuals (isolated) |
+| --- | --- | --- |
+| Fee | 0.1% (each side) | 0.05% (open and close) |
+| Slippage | 0.05% on market orders (buy ×1.0005 / sell ×0.9995); none on limit orders | Same as spot |
+| Leverage | — | 1–20x |
+| Maintenance margin rate | — | 0.5% |
+| Minimum order | 10 USDT | 10 USDT |
+| Starting virtual balance | 100,000 USDT (resettable) | Same account as spot |
+
+Liquidation price formulas (adjusted dynamically as position margin changes):
+
+- Long: `entry × (1 − 1/leverage) / (1 − 0.005)`
+- Short: `entry × (1 + 1/leverage) / (1 + 0.005)`
+
+Margin-ratio warnings come in two stages: yellow, then red. A position's maximum loss is capped at its own margin — no negative equity, no spillover to other positions.
+
+## Tech stack
+
+- Frontend: React + TypeScript
+- Backend: Bun + TypeScript server actions + SQLite (Drizzle migrations), one process serving the frontend and the settlement timer
+- Market data: Binance public API (official public data domain as primary), Bybit / OKX automatic fallbacks; funding rates from Binance futures premiumIndex
+
+## About this project
+
+The requirements and trading-rule design are the author's own; implementation was AI-assisted. It is a learning project: the point is not the UI, but getting the core exchange rules — slippage, fees, liquidation judgement, funding, and bill reconciliation — right, to the cent.
+
+## Disclaimer
+
+For learning and simulation only. It connects to no real exchange account, involves no real funds, and is not investment advice. Cryptocurrency derivatives are extremely risky; never treat simulated results as a basis for live trading.
+
+## License
+
+MIT

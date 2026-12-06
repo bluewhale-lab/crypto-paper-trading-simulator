@@ -1,9 +1,14 @@
 # 虚拟币模拟交易所 · Crypto Paper Trading Simulator
 
+中文 | [English](README.en.md)
+
+![Version](https://img.shields.io/badge/version-v0.2-blueviolet)
 ![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
 ![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
 ![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
+
+当前版本：**v0.2**（独立运行版：本机部署、浏览器打开使用）
 
 接**真实行情**、用**虚拟资金**练手的加密货币模拟交易系统：现货 + USDT 永续合约，带滑点、手续费、动态爆仓价与资金费结算。行情是真的，钱是假的，规则按真实交易所的口径来。
 
@@ -16,6 +21,37 @@ A paper-trading simulator wired to **real market data** (Binance public API) wit
 | ![桌面端](docs/screenshot-desktop.png) | ![移动端](docs/screenshot-mobile.png) |
 
 深色交易终端风格：左侧币种列表、中间 K 线（15m / 1h / 4h / 1d）、右侧下单面板，底部持仓 / 挂单 / 订单记录 / 账单 / 历史战绩。
+
+## 本地部署（standalone 版）
+
+本仓库是可独立运行的版本：一个 Bun 进程同时提供交易接口、静态页面与每 60 秒一次的结算任务，不依赖任何托管平台。
+
+**产品形态：本机部署。** 服务跑在你自己的电脑上，用浏览器打开使用；账户与交易数据只保存在本机的 `data.db` 里，**不出本机**——唯一的对外请求是拉取公开行情。行情为多源兜底：币安为主源，Bybit、OKX 为备源，主源不可达时自动切换。需注意：**个别地区对币安有访问限制**，若币安在当地不可用，系统会自动改走备用源，短时可能出现行情延迟。
+
+环境要求：
+
+- [Bun](https://bun.sh) 1.x（运行时 + 包管理器）
+- 能访问 Binance / Bybit / OKX 公开行情接口的网络
+
+最省事的方式（小白推荐）：
+
+- **Windows**：双击 `start.bat`，它会检测 Bun、装依赖并启动服务，随后自动打开浏览器。
+- **Mac / Linux**：在项目目录运行 `./start.sh`（或 `bash start.sh`），流程相同。
+
+手动两条命令也可以：
+
+```bash
+bun install
+bun start
+```
+
+然后浏览器打开 **http://localhost:3000** 即可交易（端口可用环境变量 `PORT` 修改）。
+
+说明：
+
+- `bun start` 会先构建前端到 `dist/`，再启动服务；只构建不启动用 `bun run build`。
+- 账户数据保存在项目根目录的 `data.db`（SQLite，首次启动自动建表），删掉它即回到全新账户；路径可用环境变量 `DATA_DB` 修改。
+- 行情与资金费走公开接口、无需任何 API Key；所有资金均为虚拟 USDT。
 
 ## 功能
 
@@ -49,7 +85,7 @@ A paper-trading simulator wired to **real market data** (Binance public API) wit
 ## 技术栈
 
 - 前端：React + TypeScript
-- 后端：TypeScript 服务端动作 + SQLite（Drizzle 迁移）
+- 后端：Bun + TypeScript 服务端动作 + SQLite（Drizzle 迁移），单进程托管前端与定时结算
 - 行情：Binance 公开接口（主数据源为官方公开数据域），Bybit / OKX 自动兜底；资金费率取 Binance 合约 premiumIndex
 
 ## 关于本项目

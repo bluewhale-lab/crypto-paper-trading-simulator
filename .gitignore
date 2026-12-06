@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.space-build/
+.space-build-cvm/
+*.db
+*.db-shm
+*.db-wal
+.tsbuildinfo*
+audits/
+.DS_Store

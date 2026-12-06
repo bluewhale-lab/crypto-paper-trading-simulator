@@ -1,0 +1,1532 @@
+// Virtual crypto exchange — server actions.
+//
+// All funds are simulated. Market data comes from public exchange APIs
+// (Binance first, Bybit second, OKX as a reachable fallback; no keys).
+// Every refresh / trade / hourly settleCheck runs the settlement engine:
+// pending limit fills, liquidation checks and missed funding settlements,
+// all judged on 1-minute candles per the agreed rules.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { asc, desc, eq } from "drizzle-orm";
+import * as schema from "./schema";
+
+// ---------------------------------------------------------------- constants
+
+export const SYMBOLS = [
+  "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE",
+  "ADA", "AVAX", "LINK", "LTC", "TRX", "DOT",
+] as const;
+type Sym = (typeof SYMBOLS)[number];
+
+// Price/qty decimals per pair, from Binance exchangeInfo (tickSize/stepSize).
+const PRECISION: Record<Sym, { priceDec: number; qtyDec: number }> = {
+  BTC: { priceDec: 2, qtyDec: 5 },
+  ETH: { priceDec: 2, qtyDec: 4 },
+  SOL: { priceDec: 2, qtyDec: 3 },
+  BNB: { priceDec: 2, qtyDec: 3 },
+  XRP: { priceDec: 4, qtyDec: 1 },
+  DOGE: { priceDec: 5, qtyDec: 0 },
+  ADA: { priceDec: 4, qtyDec: 1 },
+  AVAX: { priceDec: 3, qtyDec: 2 },
+  LINK: { priceDec: 3, qtyDec: 2 },
+  LTC: { priceDec: 2, qtyDec: 3 },
+  TRX: { priceDec: 4, qtyDec: 1 },
+  DOT: { priceDec: 3, qtyDec: 2 },
+};
+
+const INITIAL_CASH = 100_000;
+const SPOT_FEE_RATE = 0.001; // 0.1%
+const FUTURES_FEE_RATE = 0.0005; // 0.05%
+const SLIPPAGE_RATE = 0.0005; // 0.05% on market orders
+const MAINT_RATE = 0.005; // maintenance margin rate 0.5%
+const FUNDING_INTERVAL_MS = 8 * 3600 * 1000; // UTC 00:00 / 08:00 / 16:00
+const DEFAULT_FUNDING_RATE = 0.0001; // 0.01% fallback
+const MIN_ORDER_USDT = 10;
+
+// ------------------------------------------------------------------ helpers
+
+const roundTo = (x: number, dec: number): number => {
+  const f = 10 ** dec;
+  return Math.round((x + Number.EPSILON) * f) / f;
+};
+const money = (x: number): number => roundTo(x, 2);
+const floorTo = (x: number, dec: number): number => {
+  const f = 10 ** dec;
+  return Math.floor((x + 1e-12) * f) / f;
+};
+const priceDec = (s: Sym): number => PRECISION[s].priceDec;
+const qtyDec = (s: Sym): number => PRECISION[s].qtyDec;
+const roundPrice = (s: Sym, p: number): number => roundTo(p, priceDec(s));
+const isSym = (s: string): s is Sym =>
+  (SYMBOLS as readonly string[]).includes(s);
+
+type Pos = typeof schema.futuresPositions.$inferSelect;
+type Ord = typeof schema.orders.$inferSelect;
+
+const effMargin = (p: Pos): number => money(p.margin - p.fundingPaid);
+const dirSign = (side: "long" | "short"): number => (side === "long" ? 1 : -1);
+const upnlAt = (p: Pos, price: number): number =>
+  money(dirSign(p.side) * (price - p.entryPrice) * p.qty);
+const equityAt = (p: Pos, price: number): number =>
+  money(effMargin(p) + upnlAt(p, price) - p.openFee);
+
+/** Dynamic liquidation price: solves equity(P) = notional(P) * 0.5%. */
+function liqPrice(p: Pos): number {
+  const em = effMargin(p);
+  const raw =
+    p.side === "long"
+      ? (p.entryPrice * p.qty - em + p.openFee) / (p.qty * (1 - MAINT_RATE))
+      : (p.entryPrice * p.qty + em - p.openFee) / (p.qty * (1 + MAINT_RATE));
+  return roundPrice(p.symbol as Sym, Math.max(raw, 0));
+}
+
+// -------------------------------------------------------------- market data
+
+type Ticker = {
+  price: number;
+  changePct: number;
+  high: number;
+  low: number;
+  volumeQuote: number;
+};
+type Candle = { t: number; o: number; h: number; l: number; c: number };
+type Source = "binance" | "bybit" | "okx";
+type Market = {
+  source: Source;
+  tickers: Map<Sym, Ticker>;
+  funding: Map<Sym, number>;
+  nextFundingMs: number;
+};
+
+async function fetchJson(url: string, timeoutMs = 9000): Promise<unknown> {
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as unknown;
+}
+
+const num = (v: unknown): number => {
+  const n = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
+  return Number.isFinite(n) ? n : 0;
+};
+
+async function binanceTickers(): Promise<Map<Sym, Ticker> | null> {
+  const list = SYMBOLS.map((s) => `"${s}USDT"`).join(",");
+  const query = `symbols=${encodeURIComponent(`[${list}]`)}`;
+  for (const host of ["https://api.binance.com", "https://data-api.binance.vision"]) {
+    try {
+      const raw = await fetchJson(`${host}/api/v3/ticker/24hr?${query}`);
+      if (!Array.isArray(raw)) continue;
+      const map = new Map<Sym, Ticker>();
+      for (const row of raw as Record<string, unknown>[]) {
+        const sym = String(row.symbol ?? "").replace(/USDT$/, "");
+        if (!isSym(sym)) continue;
+        map.set(sym, {
+          price: num(row.lastPrice),
+          changePct: num(row.priceChangePercent),
+          high: num(row.highPrice),
+          low: num(row.lowPrice),
+          volumeQuote: num(row.quoteVolume),
+        });
+      }
+      if (map.size >= 10) return map;
+    } catch {
+      // try next host
+    }
+  }
+  return null;
+}
+
+async function bybitTickers(): Promise<Map<Sym, Ticker> | null> {
+  try {
+    const raw = (await fetchJson(
+      "https://api.bybit.com/v5/market/tickers?category=spot",
+    )) as { result?: { list?: Record<string, unknown>[] } };
+    const list = raw.result?.list ?? [];
+    const map = new Map<Sym, Ticker>();
+    for (const row of list) {
+      const sym = String(row.symbol ?? "").replace(/USDT$/, "");
+      if (!isSym(sym)) continue;
+      map.set(sym, {
+        price: num(row.lastPrice),
+        changePct: num(row.price24hPcnt) * 100,
+        high: num(row.highPrice24h),
+        low: num(row.lowPrice24h),
+        volumeQuote: num(row.turnover24h),
+      });
+    }
+    return map.size >= 10 ? map : null;
+  } catch {
+    return null;
+  }
+}
+
+async function okxTickers(): Promise<Map<Sym, Ticker> | null> {
+  try {
+    const raw = (await fetchJson(
+      "https://www.okx.com/api/v5/market/tickers?instType=SPOT",
+    )) as { data?: Record<string, unknown>[] };
+    const map = new Map<Sym, Ticker>();
+    for (const row of raw.data ?? []) {
+      const inst = String(row.instId ?? "");
+      if (!inst.endsWith("-USDT")) continue;
+      const sym = inst.slice(0, -5);
+      if (!isSym(sym)) continue;
+      const last = num(row.last);
+      const open = num(row.open24h);
+      map.set(sym, {
+        price: last,
+        changePct: open > 0 ? ((last - open) / open) * 100 : 0,
+        high: num(row.high24h),
+        low: num(row.low24h),
+        volumeQuote: num(row.volCcy24h),
+      });
+    }
+    return map.size >= 10 ? map : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFunding(): Promise<{ rates: Map<Sym, number>; nextMs: number }> {
+  const rates = new Map<Sym, number>();
+  let nextMs = 0;
+  for (const url of [
+    "https://fapi.binance.com/fapi/v1/premiumIndex",
+    "https://www.binance.com/fapi/v1/premiumIndex",
+  ]) {
+    try {
+      const raw = await fetchJson(url);
+      if (!Array.isArray(raw)) continue;
+      for (const row of raw as Record<string, unknown>[]) {
+        const sym = String(row.symbol ?? "").replace(/USDT$/, "");
+        if (!isSym(sym)) continue;
+        rates.set(sym, num(row.lastFundingRate));
+        const nf = num(row.nextFundingTime);
+        if (nf > 0 && (nextMs === 0 || nf < nextMs)) nextMs = nf;
+      }
+      if (rates.size >= 10) return { rates, nextMs };
+    } catch {
+      // try next host
+    }
+  }
+  if (rates.size === 0) {
+    // OKX fallback, one call per symbol.
+    await Promise.all(
+      SYMBOLS.map(async (s) => {
+        try {
+          const raw = (await fetchJson(
+            `https://www.okx.com/api/v5/public/funding-rate?instId=${s}-USDT-SWAP`,
+          )) as { data?: Record<string, unknown>[] };
+          const row = (raw.data ?? [])[0];
+          if (row) rates.set(s, num(row.fundingRate));
+        } catch {
+          // leave unset -> default rate applies
+        }
+      }),
+    );
+  }
+  return { rates, nextMs };
+}
+
+async function getMarket(): Promise<Market | null> {
+  let source: Source = "binance";
+  let tickers = await binanceTickers();
+  if (!tickers) {
+    source = "bybit";
+    tickers = await bybitTickers();
+  }
+  if (!tickers) {
+    source = "okx";
+    tickers = await okxTickers();
+  }
+  if (!tickers) return null;
+  const funding = await fetchFunding();
+  const now = Date.now();
+  const nextBoundary =
+    Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS +
+    FUNDING_INTERVAL_MS;
+  return {
+    source,
+    tickers,
+    funding: funding.rates,
+    nextFundingMs: funding.nextMs > now ? funding.nextMs : nextBoundary,
+  };
+}
+
+const BINANCE_INTERVAL: Record<string, string> = {
+  "1m": "1m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d",
+};
+const BYBIT_INTERVAL: Record<string, string> = {
+  "1m": "1", "15m": "15", "1h": "60", "4h": "240", "1d": "D",
+};
+const OKX_INTERVAL: Record<string, string> = {
+  "1m": "1m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D",
+};
+
+async function getCandles(
+  symbol: Sym,
+  interval: string,
+  limit: number,
+): Promise<{ candles: Candle[]; source: Source } | null> {
+  const bi = BINANCE_INTERVAL[interval] ?? "15m";
+  for (const host of ["https://api.binance.com", "https://data-api.binance.vision"]) {
+    try {
+      const raw = await fetchJson(
+        `${host}/api/v3/klines?symbol=${symbol}USDT&interval=${bi}&limit=${limit}`,
+      );
+      if (!Array.isArray(raw) || raw.length === 0) continue;
+      const candles = (raw as unknown[][]).map((k) => ({
+        t: num(k[0]),
+        o: num(k[1]),
+        h: num(k[2]),
+        l: num(k[3]),
+        c: num(k[4]),
+      }));
+      return { candles, source: "binance" };
+    } catch {
+      // next host / source
+    }
+  }
+  try {
+    const raw = (await fetchJson(
+      `https://api.bybit.com/v5/market/kline?category=spot&symbol=${symbol}USDT&interval=${BYBIT_INTERVAL[interval] ?? "15"}&limit=${limit}`,
+    )) as { result?: { list?: string[][] } };
+    const list = raw.result?.list ?? [];
+    if (list.length > 0) {
+      const candles = list
+        .map((k) => ({
+          t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]),
+        }))
+        .sort((a, b) => a.t - b.t);
+      return { candles, source: "bybit" };
+    }
+  } catch {
+    // fall through to OKX
+  }
+  try {
+    const raw = (await fetchJson(
+      `https://www.okx.com/api/v5/market/candles?instId=${symbol}-USDT&bar=${OKX_INTERVAL[interval] ?? "15m"}&limit=${limit}`,
+    )) as { data?: string[][] };
+    const list = raw.data ?? [];
+    if (list.length > 0) {
+      const candles = list
+        .map((k) => ({
+          t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]),
+        }))
+        .sort((a, b) => a.t - b.t);
+      return { candles, source: "okx" };
+    }
+  } catch {
+    // no source reachable
+  }
+  return null;
+}
+
+// ------------------------------------------------------------ account state
+
+type Account = typeof schema.accountState.$inferSelect;
+type Holding = typeof schema.spotHoldings.$inferSelect;
+
+async function ensureAccount(ctx: Ctx): Promise<Account> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.accountState)
+    .where(eq(schema.accountState.id, 1));
+  const existing = rows[0];
+  if (existing) return existing;
+  const now = Date.now();
+  const fresh: Account = {
+    id: 1,
+    cash: INITIAL_CASH,
+    equityCurve: JSON.stringify([{ t: now, v: INITIAL_CASH }]),
+    lastFundingMs:
+      Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS,
+    lastCheckMs: now,
+    roundStartedMs: now,
+  };
+  await db.insert(schema.accountState).values(fresh);
+  return fresh;
+}
+
+async function saveCash(ctx: Ctx, cash: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.accountState)
+    .set({ cash: money(cash) })
+    .where(eq(schema.accountState.id, 1));
+}
+
+async function addHolding(
+  ctx: Ctx,
+  symbol: Sym,
+  addQty: number,
+  basisPrice: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.spotHoldings)
+    .where(eq(schema.spotHoldings.symbol, symbol));
+  const h = rows[0];
+  if (h) {
+    const qty = roundTo(h.qty + addQty, qtyDec(symbol));
+    const avg =
+      qty > 0 ? (h.qty * h.avgCost + addQty * basisPrice) / qty : basisPrice;
+    await db
+      .update(schema.spotHoldings)
+      .set({ qty, avgCost: roundPrice(symbol, avg) })
+      .where(eq(schema.spotHoldings.id, h.id));
+  } else {
+    await db.insert(schema.spotHoldings).values({
+      symbol,
+      qty: roundTo(addQty, qtyDec(symbol)),
+      avgCost: roundPrice(symbol, basisPrice),
+    });
+  }
+}
+
+async function reduceHolding(
+  ctx: Ctx,
+  symbol: Sym,
+  subQty: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.spotHoldings)
+    .where(eq(schema.spotHoldings.symbol, symbol));
+  const h = rows[0];
+  if (!h) return;
+  const qty = roundTo(h.qty - subQty, qtyDec(symbol));
+  if (qty <= 0) {
+    await db
+      .delete(schema.spotHoldings)
+      .where(eq(schema.spotHoldings.id, h.id));
+  } else {
+    await db
+      .update(schema.spotHoldings)
+      .set({ qty })
+      .where(eq(schema.spotHoldings.id, h.id));
+  }
+}
+
+async function insertBill(
+  ctx: Ctx,
+  bill: {
+    kind: "spot_trade" | "futures_open" | "futures_close" | "liquidation" | "funding";
+    symbol: string | null;
+    description: string;
+    grossPnl: number;
+    fee: number;
+    slippage: number;
+    funding: number;
+    net: number;
+  },
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.insert(schema.bills).values({
+    kind: bill.kind,
+    symbol: bill.symbol,
+    description: bill.description,
+    grossPnl: money(bill.grossPnl),
+    fee: money(bill.fee),
+    slippage: money(bill.slippage),
+    funding: money(bill.funding),
+    net: money(bill.net),
+    createdMs: Date.now(),
+  });
+}
+
+// -------------------------------------------------------- settlement engine
+
+type SettleResult = { fills: number; liquidations: number; fundingEvents: number };
+
+async function liquidatePosition(
+  ctx: Ctx,
+  account: Account,
+  pos: Pos,
+  settlePrice: number,
+  whenMs: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const dir = dirSign(pos.side);
+  const grossExec = dir * (settlePrice - pos.entryPrice) * pos.qty;
+  const payout = Math.max(0, money(effMargin(pos) + grossExec));
+  const grossRef = money(dir * (settlePrice - pos.refEntryPrice) * pos.qty);
+  const netPnl = money(payout - pos.margin - pos.openFee);
+  account.cash = money(account.cash + payout);
+  await saveCash(ctx, account.cash);
+  await db
+    .update(schema.futuresPositions)
+    .set({
+      status: "liquidated",
+      closePrice: settlePrice,
+      closeFee: 0,
+      grossPnl: grossRef,
+      netPnl,
+      closedMs: whenMs,
+    })
+    .where(eq(schema.futuresPositions.id, pos.id));
+  await db.insert(schema.orders).values({
+    market: "futures",
+    symbol: pos.symbol,
+    side: pos.side,
+    type: "market",
+    limitPrice: null,
+    refPrice: null,
+    qty: pos.qty,
+    amountUsdt: money(pos.qty * settlePrice),
+    leverage: pos.leverage,
+    margin: pos.margin,
+    status: "liquidated",
+    fillPrice: settlePrice,
+    fee: money(pos.openFee),
+    slippageCost: money(pos.openSlippage),
+    grossPnl: grossRef,
+    fundingTotal: money(pos.fundingPaid),
+    netPnl,
+    positionId: pos.id,
+    note: "爆仓强平",
+    createdMs: whenMs,
+    filledMs: whenMs,
+  });
+  await insertBill(ctx, {
+    kind: "liquidation",
+    symbol: pos.symbol,
+    description: `${pos.symbol} 永续 ${pos.side === "long" ? "做多" : "做空"} ${pos.leverage}倍 爆仓 @ ${settlePrice}`,
+    // Event-based: open fee/slippage and funding were already billed on
+    // their own events, so this bill is the liquidation's price result
+    // alone and bill nets stay additive (see closePosition).
+    grossPnl: grossRef,
+    fee: 0,
+    slippage: 0,
+    funding: 0,
+    net: grossRef,
+  });
+  pos.status = "liquidated";
+}
+
+async function fillLimitOrder(
+  ctx: Ctx,
+  account: Account,
+  order: Ord,
+  fillCandleT: number,
+): Promise<Pos | null> {
+  const db = ctx.db<typeof schema>();
+  const sym = order.symbol as Sym;
+  const limit = order.limitPrice ?? 0;
+  const filledMs = fillCandleT + 60000;
+  let created: Pos | null = null;
+
+  if (order.market === "spot" && order.side === "buy") {
+    // Cash (cost + fee) was frozen at placement; just deliver the coins.
+    await addHolding(ctx, sym, order.qty, limit);
+    order.grossPnl = 0;
+    order.netPnl = money(-order.fee);
+    await insertBill(ctx, {
+      kind: "spot_trade",
+      symbol: sym,
+      description: `${sym} 现货限价买入 ${order.qty} @ ${limit}`,
+      grossPnl: 0,
+      fee: order.fee,
+      slippage: 0,
+      funding: 0,
+      net: money(-order.fee),
+    });
+  } else if (order.market === "spot" && order.side === "sell") {
+    // Coins were frozen out of the holding at placement.
+    const proceeds = money(order.qty * limit);
+    const fee = money(proceeds * SPOT_FEE_RATE);
+    account.cash = money(account.cash + proceeds - fee);
+    await saveCash(ctx, account.cash);
+    const basis = order.refPrice ?? limit;
+    const gross = money((limit - basis) * order.qty);
+    order.fee = fee;
+    order.grossPnl = gross;
+    order.netPnl = money(gross - fee);
+    await insertBill(ctx, {
+      kind: "spot_trade",
+      symbol: sym,
+      description: `${sym} 现货限价卖出 ${order.qty} @ ${limit}`,
+      grossPnl: gross,
+      fee,
+      slippage: 0,
+      funding: 0,
+      net: money(gross - fee),
+    });
+  } else if (order.market === "futures") {
+    // Margin + estimated fee were frozen at placement.
+    const margin = order.margin ?? 0;
+    const lev = order.leverage ?? 1;
+    const qty = floorTo((margin * lev) / limit, qtyDec(sym));
+    const notional = qty * limit;
+    const openFee = money(notional * FUTURES_FEE_RATE);
+    const refund = money(order.fee - openFee);
+    if (refund !== 0) {
+      account.cash = money(account.cash + refund);
+      await saveCash(ctx, account.cash);
+    }
+    const inserted = await db
+      .insert(schema.futuresPositions)
+      .values({
+        symbol: sym,
+        side: order.side === "long" ? "long" : "short",
+        leverage: lev,
+        qty,
+        entryPrice: limit,
+        refEntryPrice: limit,
+        openSlippage: 0,
+        margin,
+        openFee,
+        fundingPaid: 0,
+        status: "open",
+        openedMs: filledMs,
+      })
+      .returning();
+    created = inserted[0] ?? null;
+    order.fee = openFee;
+    order.grossPnl = 0;
+    order.netPnl = money(-openFee);
+    order.qty = qty;
+    order.amountUsdt = money(notional);
+    order.positionId = created?.id ?? null;
+    await insertBill(ctx, {
+      kind: "futures_open",
+      symbol: sym,
+      description: `${sym} 永续限价${order.side === "long" ? "开多" : "开空"} ${lev}倍 @ ${limit}`,
+      grossPnl: 0,
+      fee: openFee,
+      slippage: 0,
+      funding: 0,
+      net: money(-openFee),
+    });
+  }
+
+  order.status = "filled";
+  order.fillPrice = limit;
+  order.filledMs = filledMs;
+  await db
+    .update(schema.orders)
+    .set({
+      status: "filled",
+      fillPrice: limit,
+      filledMs,
+      fee: order.fee,
+      qty: order.qty,
+      amountUsdt: order.amountUsdt,
+      grossPnl: order.grossPnl,
+      netPnl: order.netPnl,
+      positionId: order.positionId,
+    })
+    .where(eq(schema.orders.id, order.id));
+  return created;
+}
+
+/**
+ * Runs funding settlement, limit-order fills and liquidation checks against
+ * the latest 1-minute candles. Called on every refresh, every trade action
+ * and by the hourly settleCheck cron.
+ */
+async function runSettlement(
+  ctx: Ctx,
+  market: Market,
+): Promise<SettleResult> {
+  const db = ctx.db<typeof schema>();
+  const account = await ensureAccount(ctx);
+  const now = Date.now();
+  const result: SettleResult = { fills: 0, liquidations: 0, fundingEvents: 0 };
+
+  const positions = (
+    await db
+      .select()
+      .from(schema.futuresPositions)
+      .where(eq(schema.futuresPositions.status, "open"))
+      .orderBy(asc(schema.futuresPositions.id))
+  ).slice();
+  const pending = (
+    await db
+      .select()
+      .from(schema.orders)
+      .where(eq(schema.orders.status, "pending"))
+      .orderBy(asc(schema.orders.id))
+  ).slice();
+
+  // ---- funding: settle every missed UTC 00/08/16 boundary
+  const lastBoundary = Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS;
+  if (account.lastFundingMs < lastBoundary) {
+    for (const pos of positions) {
+      const from = Math.max(account.lastFundingMs, pos.openedMs);
+      const firstB =
+        Math.floor(from / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS +
+        FUNDING_INTERVAL_MS;
+      if (firstB > lastBoundary) continue;
+      const count =
+        Math.floor((lastBoundary - firstB) / FUNDING_INTERVAL_MS) + 1;
+      const ticker = market.tickers.get(pos.symbol as Sym);
+      if (!ticker) continue;
+      const rate = market.funding.get(pos.symbol as Sym) ?? DEFAULT_FUNDING_RATE;
+      const cost = money(
+        dirSign(pos.side) * rate * pos.qty * ticker.price * count,
+      );
+      if (cost === 0) continue;
+      pos.fundingPaid = money(pos.fundingPaid + cost);
+      result.fundingEvents += 1;
+      await db
+        .update(schema.futuresPositions)
+        .set({ fundingPaid: pos.fundingPaid })
+        .where(eq(schema.futuresPositions.id, pos.id));
+      await insertBill(ctx, {
+        kind: "funding",
+        symbol: pos.symbol,
+        description: `${pos.symbol} 永续资金费结算 ×${count} 期（费率 ${(rate * 100).toFixed(4)}%）`,
+        grossPnl: 0,
+        fee: 0,
+        slippage: 0,
+        funding: cost,
+        net: money(-cost),
+      });
+    }
+    account.lastFundingMs = lastBoundary;
+  }
+
+  // ---- 1m candles for every symbol with open exposure
+  const needSymbols = new Set<string>();
+  for (const p of positions) needSymbols.add(p.symbol);
+  for (const o of pending) needSymbols.add(o.symbol);
+  const candlesBySymbol = new Map<string, Candle[]>();
+  await Promise.all(
+    [...needSymbols].map(async (s) => {
+      if (!isSym(s)) return;
+      const got = await getCandles(s, "1m", 1000);
+      if (got) candlesBySymbol.set(s, got.candles);
+    }),
+  );
+
+  // ---- limit fills (judged on 1m candle high/low, filled at the limit)
+  const newPositions: Pos[] = [];
+  for (const order of pending) {
+    if (order.limitPrice == null) continue;
+    const candles = candlesBySymbol.get(order.symbol) ?? [];
+    const hit = candles.find(
+      (cd) =>
+        cd.t + 60000 > order.createdMs &&
+        (order.side === "buy" || order.side === "long"
+          ? cd.l <= (order.limitPrice ?? Infinity)
+          : cd.h >= (order.limitPrice ?? -Infinity)),
+    );
+    if (!hit) continue;
+    const created = await fillLimitOrder(ctx, account, order, hit.t);
+    result.fills += 1;
+    if (created) newPositions.push(created);
+  }
+  positions.push(...newPositions);
+  const newIds = new Set(newPositions.map((p) => p.id));
+
+  // ---- liquidation checks (adverse-first within each minute candle)
+  for (const pos of positions) {
+    if (pos.status !== "open") continue;
+    const candles = candlesBySymbol.get(pos.symbol) ?? [];
+    const liq = liqPrice(pos);
+    // Positions filled retroactively in this run (limit touched while the
+    // user was away) must be scanned from their backdated open time, not
+    // from the global lastCheckMs cursor, or a breach hours ago is missed.
+    const sinceMs = newIds.has(pos.id)
+      ? pos.openedMs
+      : Math.max(pos.openedMs, account.lastCheckMs);
+    const hit = candles.find(
+      (cd) =>
+        cd.t + 60000 > sinceMs &&
+        cd.t >= pos.openedMs - 60000 &&
+        (pos.side === "long" ? cd.l <= liq : cd.h >= liq),
+    );
+    if (hit) {
+      await liquidatePosition(ctx, account, pos, liq, hit.t + 60000);
+      result.liquidations += 1;
+      continue;
+    }
+    // Funding may have eaten the margin without a price touch.
+    const ticker = market.tickers.get(pos.symbol as Sym);
+    if (ticker && equityAt(pos, ticker.price) <= money(pos.qty * ticker.price * MAINT_RATE)) {
+      await liquidatePosition(ctx, account, pos, ticker.price, now);
+      result.liquidations += 1;
+    }
+  }
+
+  // ---- funding backfill for positions filled retroactively in this run:
+  // the global funding cursor has already advanced past the boundaries
+  // between their backdated open time and now, so settle those here.
+  for (const pos of newPositions) {
+    if (pos.status !== "open") continue;
+    const firstB =
+      Math.floor(pos.openedMs / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS +
+      FUNDING_INTERVAL_MS;
+    if (firstB > lastBoundary) continue;
+    const count =
+      Math.floor((lastBoundary - firstB) / FUNDING_INTERVAL_MS) + 1;
+    const ticker = market.tickers.get(pos.symbol as Sym);
+    if (!ticker) continue;
+    const rate = market.funding.get(pos.symbol as Sym) ?? DEFAULT_FUNDING_RATE;
+    const cost = money(dirSign(pos.side) * rate * pos.qty * ticker.price * count);
+    if (cost === 0) continue;
+    pos.fundingPaid = money(pos.fundingPaid + cost);
+    result.fundingEvents += 1;
+    await db
+      .update(schema.futuresPositions)
+      .set({ fundingPaid: pos.fundingPaid })
+      .where(eq(schema.futuresPositions.id, pos.id));
+    await insertBill(ctx, {
+      kind: "funding",
+      symbol: pos.symbol,
+      description: `${pos.symbol} 永续资金费补结 ×${count} 期（费率 ${(rate * 100).toFixed(4)}%）`,
+      grossPnl: 0,
+      fee: 0,
+      slippage: 0,
+      funding: cost,
+      net: money(-cost),
+    });
+  }
+
+  account.lastCheckMs = now;
+  await db
+    .update(schema.accountState)
+    .set({ lastFundingMs: account.lastFundingMs, lastCheckMs: now })
+    .where(eq(schema.accountState.id, 1));
+  return result;
+}
+
+// ------------------------------------------------------------- state output
+
+const tickerZ = z.object({
+  symbol: z.string(), price: z.number(), changePct: z.number(),
+  high: z.number(), low: z.number(), volumeQuote: z.number(),
+  priceDec: z.number(), qtyDec: z.number(), fundingRate: z.number(),
+});
+const holdingZ = z.object({
+  symbol: z.string(), qty: z.number(), avgCost: z.number(), price: z.number(),
+  value: z.number(), pnl: z.number(), pnlPct: z.number(),
+});
+const positionZ = z.object({
+  id: z.number(), symbol: z.string(), side: z.string(), leverage: z.number(),
+  qty: z.number(), entryPrice: z.number(), price: z.number(), margin: z.number(),
+  upnl: z.number(), upnlPct: z.number(), liqPrice: z.number(),
+  marginRatioPct: z.number(), fundingPaid: z.number(), openedMs: z.number(),
+});
+const orderZ = z.object({
+  id: z.number(), market: z.string(), symbol: z.string(), side: z.string(),
+  type: z.string(), limitPrice: z.number().nullable(), qty: z.number(),
+  amountUsdt: z.number(), leverage: z.number().nullable(),
+  margin: z.number().nullable(), status: z.string(),
+  fillPrice: z.number().nullable(), fee: z.number(), slippageCost: z.number(),
+  grossPnl: z.number().nullable(), fundingTotal: z.number(),
+  netPnl: z.number().nullable(), note: z.string(), createdMs: z.number(),
+  filledMs: z.number().nullable(),
+});
+const billZ = z.object({
+  id: z.number(), kind: z.string(), symbol: z.string().nullable(),
+  description: z.string(), grossPnl: z.number(), fee: z.number(),
+  slippage: z.number(), funding: z.number(), net: z.number(),
+  createdMs: z.number(),
+});
+const historyZ = z.object({
+  id: z.number(), finalEquity: z.number(), totalPnl: z.number(),
+  tradeCount: z.number(), liquidationCount: z.number(),
+  startedMs: z.number(), endedMs: z.number(),
+});
+const stateResponse = z.object({
+  marketOk: z.boolean(),
+  source: z.string(),
+  updatedMs: z.number(),
+  nextFundingMs: z.number(),
+  tickers: z.array(tickerZ),
+  account: z.object({
+    cash: z.number(), spotValue: z.number(), marginUsed: z.number(),
+    frozen: z.number(),
+    totalEquity: z.number(), totalPnl: z.number(), totalPnlPct: z.number(),
+  }),
+  holdings: z.array(holdingZ),
+  positions: z.array(positionZ),
+  orders: z.array(orderZ),
+  bills: z.array(billZ),
+  history: z.array(historyZ),
+  equityCurve: z.array(z.object({ t: z.number(), v: z.number() })),
+});
+type StateOut = z.infer<typeof stateResponse>;
+
+async function buildState(ctx: Ctx, market: Market | null): Promise<StateOut> {
+  const db = ctx.db<typeof schema>();
+  const account = await ensureAccount(ctx);
+  const now = Date.now();
+  const priceOf = (h: Holding): number =>
+    market?.tickers.get(h.symbol as Sym)?.price ?? h.avgCost;
+
+  const holdingRows = await db.select().from(schema.spotHoldings);
+  const holdings = holdingRows.map((h) => {
+    const price = priceOf(h);
+    const value = money(h.qty * price);
+    const pnl = money((price - h.avgCost) * h.qty);
+    return {
+      symbol: h.symbol,
+      qty: h.qty,
+      avgCost: h.avgCost,
+      price,
+      value,
+      pnl,
+      pnlPct: h.avgCost > 0 ? roundTo(((price - h.avgCost) / h.avgCost) * 100, 2) : 0,
+    };
+  });
+  const spotValue = money(holdings.reduce((a, h) => a + h.value, 0));
+
+  const openPos = await db
+    .select()
+    .from(schema.futuresPositions)
+    .where(eq(schema.futuresPositions.status, "open"))
+    .orderBy(desc(schema.futuresPositions.id));
+  const positions = openPos.map((p) => {
+    const price = market?.tickers.get(p.symbol as Sym)?.price ?? p.entryPrice;
+    const upnl = upnlAt(p, price);
+    const equity = equityAt(p, price);
+    const notional = p.qty * price;
+    return {
+      id: p.id,
+      symbol: p.symbol,
+      side: p.side,
+      leverage: p.leverage,
+      qty: p.qty,
+      entryPrice: p.entryPrice,
+      price,
+      margin: effMargin(p),
+      upnl,
+      upnlPct: p.margin > 0 ? roundTo((upnl / p.margin) * 100, 2) : 0,
+      liqPrice: liqPrice(p),
+      marginRatioPct: notional > 0 ? roundTo((equity / notional) * 100, 2) : 0,
+      fundingPaid: p.fundingPaid,
+      openedMs: p.openedMs,
+    };
+  });
+  const marginUsed = money(openPos.reduce((a, p) => a + effMargin(p), 0));
+  const posValue = money(
+    positions.reduce((a, p) => a + Math.max(0, p.margin + p.upnl), 0),
+  );
+
+  // Funds frozen by pending orders are still the user's assets: a spot
+  // buy freezes cost + fee, a spot sell freezes coins (marked at the
+  // current price), a futures open freezes margin + estimated fee.
+  const pendingRows = await db
+    .select()
+    .from(schema.orders)
+    .where(eq(schema.orders.status, "pending"));
+  let frozen = 0;
+  for (const o of pendingRows) {
+    if (o.market === "spot" && o.side === "buy") {
+      frozen += o.qty * (o.limitPrice ?? 0) + o.fee;
+    } else if (o.market === "spot" && o.side === "sell") {
+      const px =
+        market?.tickers.get(o.symbol as Sym)?.price ?? o.limitPrice ?? 0;
+      frozen += o.qty * px;
+    } else if (o.market === "futures") {
+      frozen += (o.margin ?? 0) + o.fee;
+    }
+  }
+  frozen = money(frozen);
+
+  const totalEquity = money(account.cash + spotValue + posValue + frozen);
+  const totalPnl = money(totalEquity - INITIAL_CASH);
+
+  // Equity curve snapshot (throttled to one point per ~45s).
+  let curve: { t: number; v: number }[] = [];
+  try {
+    const parsed: unknown = JSON.parse(account.equityCurve);
+    if (Array.isArray(parsed)) {
+      curve = parsed.filter(
+        (pt): pt is { t: number; v: number } =>
+          typeof pt === "object" && pt !== null &&
+          typeof (pt as { t?: unknown }).t === "number" &&
+          typeof (pt as { v?: unknown }).v === "number",
+      );
+    }
+  } catch {
+    curve = [];
+  }
+  if (market) {
+    const last = curve[curve.length - 1];
+    if (!last || now - last.t >= 45000) {
+      curve.push({ t: now, v: totalEquity });
+      if (curve.length > 1200) curve = curve.filter((_, i) => i % 2 === 0);
+      await db
+        .update(schema.accountState)
+        .set({ equityCurve: JSON.stringify(curve) })
+        .where(eq(schema.accountState.id, 1));
+    }
+  }
+
+  const orderRows = await db
+    .select()
+    .from(schema.orders)
+    .orderBy(desc(schema.orders.id))
+    .limit(100);
+  const billRows = await db
+    .select()
+    .from(schema.bills)
+    .orderBy(desc(schema.bills.id))
+    .limit(100);
+  const historyRows = await db
+    .select()
+    .from(schema.historyRounds)
+    .orderBy(desc(schema.historyRounds.id))
+    .limit(50);
+
+  return {
+    marketOk: market != null,
+    source: market?.source ?? "none",
+    updatedMs: now,
+    nextFundingMs:
+      market?.nextFundingMs ??
+      Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS +
+        FUNDING_INTERVAL_MS,
+    tickers: market
+      ? SYMBOLS.flatMap((s) => {
+          const t = market.tickers.get(s);
+          if (!t) return [];
+          return [{
+            symbol: s,
+            price: t.price,
+            changePct: roundTo(t.changePct, 2),
+            high: t.high,
+            low: t.low,
+            volumeQuote: money(t.volumeQuote),
+            priceDec: PRECISION[s].priceDec,
+            qtyDec: PRECISION[s].qtyDec,
+            fundingRate: market.funding.get(s) ?? DEFAULT_FUNDING_RATE,
+          }];
+        })
+      : [],
+    account: {
+      cash: account.cash,
+      spotValue,
+      marginUsed,
+      frozen,
+      totalEquity,
+      totalPnl,
+      totalPnlPct: roundTo((totalPnl / INITIAL_CASH) * 100, 2),
+    },
+    holdings,
+    positions,
+    orders: orderRows.map((o) => ({
+      id: o.id, market: o.market, symbol: o.symbol, side: o.side,
+      type: o.type, limitPrice: o.limitPrice, qty: o.qty,
+      amountUsdt: o.amountUsdt, leverage: o.leverage, margin: o.margin,
+      status: o.status, fillPrice: o.fillPrice, fee: o.fee,
+      slippageCost: o.slippageCost, grossPnl: o.grossPnl,
+      fundingTotal: o.fundingTotal, netPnl: o.netPnl, note: o.note,
+      createdMs: o.createdMs, filledMs: o.filledMs,
+    })),
+    bills: billRows.map((b) => ({
+      id: b.id, kind: b.kind, symbol: b.symbol, description: b.description,
+      grossPnl: b.grossPnl, fee: b.fee, slippage: b.slippage,
+      funding: b.funding, net: b.net, createdMs: b.createdMs,
+    })),
+    history: historyRows.map((h) => ({
+      id: h.id, finalEquity: h.finalEquity, totalPnl: h.totalPnl,
+      tradeCount: h.tradeCount, liquidationCount: h.liquidationCount,
+      startedMs: h.startedMs, endedMs: h.endedMs,
+    })),
+    equityCurve: curve,
+  };
+}
+
+const okResponse = z.object({ ok: z.literal(true), message: z.string() });
+type OkOut = z.infer<typeof okResponse>;
+
+async function freshMarketOrThrow(): Promise<Market> {
+  const market = await getMarket();
+  if (!market) throw new Error("行情源暂时不可用，请稍后重试");
+  return market;
+}
+
+// ------------------------------------------------------------------ actions
+
+export const Actions = {
+  refresh: defineAction({
+    description:
+      "拉取最新行情并运行结算（挂单成交、爆仓、资金费），返回账户、持仓、订单、账单与净值曲线的完整状态。",
+    request: z.object({}),
+    response: stateResponse,
+    async handler(ctx): Promise<StateOut> {
+      const market = await getMarket();
+      if (market) await runSettlement(ctx, market);
+      return buildState(ctx, market);
+    },
+  }),
+
+  getKlines: defineAction({
+    description: "获取某个 USDT 交易对指定周期的 K 线数据。",
+    request: z.object({
+      symbol: z.enum(SYMBOLS),
+      interval: z.enum(["15m", "1h", "4h", "1d"]),
+    }),
+    response: z.object({
+      source: z.string(),
+      candles: z.array(
+        z.object({
+          t: z.number(), o: z.number(), h: z.number(),
+          l: z.number(), c: z.number(),
+        }),
+      ),
+    }),
+    async handler(_ctx, args) {
+      const got = await getCandles(args.symbol, args.interval, 120);
+      if (!got) throw new Error("K 线数据暂时不可用，请稍后重试");
+      return got;
+    },
+  }),
+
+  placeSpotOrder: defineAction({
+    description: "现货下单：市价（带 0.05% 滑点）或限价挂单，手续费 0.1%。",
+    request: z.object({
+      symbol: z.enum(SYMBOLS),
+      side: z.enum(["buy", "sell"]),
+      type: z.enum(["market", "limit"]),
+      amountUsdt: z.number().positive().max(100_000_000).optional(),
+      qty: z.number().positive().max(1_000_000_000).optional(),
+      limitPrice: z.number().positive().max(10_000_000).optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const market = await freshMarketOrThrow();
+      await runSettlement(ctx, market);
+      const account = await ensureAccount(ctx);
+      const sym = args.symbol;
+      const ticker = market.tickers.get(sym);
+      if (!ticker) throw new Error("该币种行情暂时不可用");
+      const ref = ticker.price;
+      const now = Date.now();
+
+      if (args.side === "buy" && args.type === "market") {
+        const amount = args.amountUsdt ?? 0;
+        if (amount < MIN_ORDER_USDT)
+          throw new Error(`下单金额不能低于 ${MIN_ORDER_USDT} USDT`);
+        const exec = roundPrice(sym, ref * (1 + SLIPPAGE_RATE));
+        const qty = floorTo(amount / exec, qtyDec(sym));
+        if (qty <= 0) throw new Error("下单金额太小，买不到最小数量");
+        const cost = money(qty * exec);
+        const fee = money(cost * SPOT_FEE_RATE);
+        if (money(cost + fee) > account.cash)
+          throw new Error(
+            `可用余额不足：本次需要 ${money(cost + fee).toFixed(2)} USDT，可用 ${account.cash.toFixed(2)} USDT`,
+          );
+        account.cash = money(account.cash - cost - fee);
+        await saveCash(ctx, account.cash);
+        await addHolding(ctx, sym, qty, ref);
+        const slippage = money((exec - ref) * qty);
+        await db.insert(schema.orders).values({
+          market: "spot", symbol: sym, side: "buy", type: "market",
+          limitPrice: null, refPrice: ref, qty, amountUsdt: cost,
+          leverage: null, margin: null, status: "filled", fillPrice: exec,
+          fee, slippageCost: slippage, grossPnl: 0, fundingTotal: 0,
+          netPnl: money(-fee - slippage), positionId: null, note: "",
+          createdMs: now, filledMs: now,
+        });
+        await insertBill(ctx, {
+          kind: "spot_trade", symbol: sym,
+          description: `${sym} 现货市价买入 ${qty} @ ${exec}`,
+          grossPnl: 0, fee, slippage, funding: 0, net: money(-fee - slippage),
+        });
+        ctx.invalidateQueries();
+        return { ok: true, message: `买入成交：${qty} ${sym} @ ${exec}` };
+      }
+
+      if (args.side === "buy" && args.type === "limit") {
+        const amount = args.amountUsdt ?? 0;
+        if (amount < MIN_ORDER_USDT)
+          throw new Error(`下单金额不能低于 ${MIN_ORDER_USDT} USDT`);
+        if (args.limitPrice == null) throw new Error("请填写限价");
+        const limit = roundPrice(sym, args.limitPrice);
+        if (limit >= ref)
+          throw new Error("买入限价高于现价，会立即成交，请改用市价单");
+        const qty = floorTo(amount / limit, qtyDec(sym));
+        const cost = money(qty * limit);
+        if (qty <= 0 || cost < MIN_ORDER_USDT)
+          throw new Error(`下单金额不能低于 ${MIN_ORDER_USDT} USDT`);
+        const fee = money(cost * SPOT_FEE_RATE);
+        if (money(cost + fee) > account.cash)
+          throw new Error(
+            `可用余额不足：挂单需冻结 ${money(cost + fee).toFixed(2)} USDT，可用 ${account.cash.toFixed(2)} USDT`,
+          );
+        account.cash = money(account.cash - cost - fee);
+        await saveCash(ctx, account.cash);
+        await db.insert(schema.orders).values({
+          market: "spot", symbol: sym, side: "buy", type: "limit",
+          limitPrice: limit, refPrice: ref, qty, amountUsdt: cost,
+          leverage: null, margin: null, status: "pending", fillPrice: null,
+          fee, slippageCost: 0, grossPnl: null, fundingTotal: 0,
+          netPnl: null, positionId: null, note: "挂单冻结金额",
+          createdMs: now, filledMs: null,
+        });
+        ctx.invalidateQueries();
+        return { ok: true, message: `限价买单已挂：${qty} ${sym} @ ${limit}` };
+      }
+
+      // sells need the holding row
+      const holdingRows = await db
+        .select()
+        .from(schema.spotHoldings)
+        .where(eq(schema.spotHoldings.symbol, sym));
+      const holding = holdingRows[0];
+      const sellQty = roundTo(args.qty ?? 0, qtyDec(sym));
+      if (!holding || sellQty <= 0 || sellQty > holding.qty)
+        throw new Error(
+          `持仓数量不足：当前持有 ${holding?.qty ?? 0} ${sym}`,
+        );
+
+      if (args.type === "market") {
+        if (money(sellQty * ref) < MIN_ORDER_USDT)
+          throw new Error(`下单金额不能低于 ${MIN_ORDER_USDT} USDT`);
+        const exec = roundPrice(sym, ref * (1 - SLIPPAGE_RATE));
+        const proceeds = money(sellQty * exec);
+        const fee = money(proceeds * SPOT_FEE_RATE);
+        const gross = money((ref - holding.avgCost) * sellQty);
+        const slippage = money((ref - exec) * sellQty);
+        const net = money(gross - fee - slippage);
+        account.cash = money(account.cash + proceeds - fee);
+        await saveCash(ctx, account.cash);
+        await reduceHolding(ctx, sym, sellQty);
+        await db.insert(schema.orders).values({
+          market: "spot", symbol: sym, side: "sell", type: "market",
+          limitPrice: null, refPrice: ref, qty: sellQty, amountUsdt: proceeds,
+          leverage: null, margin: null, status: "filled", fillPrice: exec,
+          fee, slippageCost: slippage, grossPnl: gross, fundingTotal: 0,
+          netPnl: net, positionId: null, note: "",
+          createdMs: now, filledMs: now,
+        });
+        await insertBill(ctx, {
+          kind: "spot_trade", symbol: sym,
+          description: `${sym} 现货市价卖出 ${sellQty} @ ${exec}`,
+          grossPnl: gross, fee, slippage, funding: 0, net,
+        });
+        ctx.invalidateQueries();
+        return { ok: true, message: `卖出成交：${sellQty} ${sym} @ ${exec}` };
+      }
+
+      // spot limit sell: freeze the coins out of the holding
+      if (args.limitPrice == null) throw new Error("请填写限价");
+      const limit = roundPrice(sym, args.limitPrice);
+      if (limit <= ref)
+        throw new Error("卖出限价低于现价，会立即成交，请改用市价单");
+      if (money(sellQty * limit) < MIN_ORDER_USDT)
+        throw new Error(`下单金额不能低于 ${MIN_ORDER_USDT} USDT`);
+      await reduceHolding(ctx, sym, sellQty);
+      await db.insert(schema.orders).values({
+        market: "spot", symbol: sym, side: "sell", type: "limit",
+        limitPrice: limit, refPrice: holding.avgCost, qty: sellQty,
+        amountUsdt: money(sellQty * limit),
+        leverage: null, margin: null, status: "pending", fillPrice: null,
+        fee: 0, slippageCost: 0, grossPnl: null, fundingTotal: 0,
+        netPnl: null, positionId: null, note: "挂单冻结持仓",
+        createdMs: now, filledMs: null,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, message: `限价卖单已挂：${sellQty} ${sym} @ ${limit}` };
+    },
+  }),
+
+  placeFuturesOrder: defineAction({
+    description:
+      "合约开仓：USDT 本位永续逐仓，做多/做空，杠杆 1–20 倍，市价带滑点或限价挂单，手续费 0.05%。",
+    request: z.object({
+      symbol: z.enum(SYMBOLS),
+      side: z.enum(["long", "short"]),
+      type: z.enum(["market", "limit"]),
+      margin: z.number().positive().max(100_000_000),
+      leverage: z.number().int().min(1).max(20),
+      limitPrice: z.number().positive().max(10_000_000).optional(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const market = await freshMarketOrThrow();
+      await runSettlement(ctx, market);
+      const account = await ensureAccount(ctx);
+      const sym = args.symbol;
+      const ticker = market.tickers.get(sym);
+      if (!ticker) throw new Error("该币种行情暂时不可用");
+      const ref = ticker.price;
+      const now = Date.now();
+      const margin = money(args.margin);
+      const lev = args.leverage;
+      if (money(margin * lev) < MIN_ORDER_USDT)
+        throw new Error(`名义价值（保证金×杠杆）不能低于 ${MIN_ORDER_USDT} USDT`);
+
+      if (args.type === "market") {
+        const exec = roundPrice(
+          sym,
+          args.side === "long" ? ref * (1 + SLIPPAGE_RATE) : ref * (1 - SLIPPAGE_RATE),
+        );
+        const qty = floorTo((margin * lev) / exec, qtyDec(sym));
+        if (qty <= 0) throw new Error("保证金太小，买不到最小数量");
+        const notional = money(qty * exec);
+        const openFee = money(notional * FUTURES_FEE_RATE);
+        if (money(margin + openFee) > account.cash)
+          throw new Error(
+            `可用余额不足：保证金 ${margin.toFixed(2)} + 手续费 ${openFee.toFixed(2)}，可用 ${account.cash.toFixed(2)} USDT`,
+          );
+        account.cash = money(account.cash - margin - openFee);
+        await saveCash(ctx, account.cash);
+        const slippage = money(Math.abs(exec - ref) * qty);
+        const inserted = await db
+          .insert(schema.futuresPositions)
+          .values({
+            symbol: sym, side: args.side, leverage: lev, qty,
+            entryPrice: exec, refEntryPrice: ref, openSlippage: slippage,
+            margin, openFee, fundingPaid: 0, status: "open", openedMs: now,
+          })
+          .returning();
+        const pos = inserted[0];
+        await db.insert(schema.orders).values({
+          market: "futures", symbol: sym, side: args.side, type: "market",
+          limitPrice: null, refPrice: ref, qty, amountUsdt: notional,
+          leverage: lev, margin, status: "filled", fillPrice: exec,
+          fee: openFee, slippageCost: slippage, grossPnl: 0, fundingTotal: 0,
+          netPnl: money(-openFee - slippage), positionId: pos?.id ?? null,
+          note: "开仓", createdMs: now, filledMs: now,
+        });
+        await insertBill(ctx, {
+          kind: "futures_open", symbol: sym,
+          description: `${sym} 永续市价${args.side === "long" ? "开多" : "开空"} ${lev}倍 @ ${exec}`,
+          grossPnl: 0, fee: openFee, slippage, funding: 0,
+          net: money(-openFee - slippage),
+        });
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          message: `${args.side === "long" ? "开多" : "开空"}成交：${qty} ${sym} @ ${exec}（${lev}倍）`,
+        };
+      }
+
+      // futures limit open: freeze margin + estimated fee
+      if (args.limitPrice == null) throw new Error("请填写限价");
+      const limit = roundPrice(sym, args.limitPrice);
+      if (args.side === "long" && limit >= ref)
+        throw new Error("做多限价高于现价，会立即成交，请改用市价单");
+      if (args.side === "short" && limit <= ref)
+        throw new Error("做空限价低于现价，会立即成交，请改用市价单");
+      const estFee = money(margin * lev * FUTURES_FEE_RATE);
+      if (money(margin + estFee) > account.cash)
+        throw new Error(
+          `可用余额不足：挂单需冻结 ${(margin + estFee).toFixed(2)} USDT，可用 ${account.cash.toFixed(2)} USDT`,
+        );
+      const estQty = floorTo((margin * lev) / limit, qtyDec(sym));
+      if (estQty <= 0) throw new Error("保证金太小，买不到最小数量");
+      account.cash = money(account.cash - margin - estFee);
+      await saveCash(ctx, account.cash);
+      await db.insert(schema.orders).values({
+        market: "futures", symbol: sym, side: args.side, type: "limit",
+        limitPrice: limit, refPrice: ref, qty: estQty,
+        amountUsdt: money(estQty * limit),
+        leverage: lev, margin, status: "pending", fillPrice: null,
+        fee: estFee, slippageCost: 0, grossPnl: null, fundingTotal: 0,
+        netPnl: null, positionId: null, note: "挂单冻结保证金",
+        createdMs: now, filledMs: null,
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `限价${args.side === "long" ? "开多" : "开空"}单已挂 @ ${limit}（${lev}倍）`,
+      };
+    },
+  }),
+
+  closePosition: defineAction({
+    description: "一键平仓：按市价（含滑点）平掉一个合约仓位并生成完整账单。",
+    request: z.object({ positionId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const market = await freshMarketOrThrow();
+      await runSettlement(ctx, market);
+      const account = await ensureAccount(ctx);
+      const rows = await db
+        .select()
+        .from(schema.futuresPositions)
+        .where(eq(schema.futuresPositions.id, args.positionId));
+      const pos = rows[0];
+      if (!pos || pos.status !== "open")
+        throw new Error("仓位不存在、已平仓或已爆仓");
+      const sym = pos.symbol as Sym;
+      const ticker = market.tickers.get(sym);
+      if (!ticker) throw new Error("该币种行情暂时不可用");
+      const ref = ticker.price;
+      const now = Date.now();
+      const dir = dirSign(pos.side);
+      const exec = roundPrice(
+        sym,
+        pos.side === "long" ? ref * (1 - SLIPPAGE_RATE) : ref * (1 + SLIPPAGE_RATE),
+      );
+      const closeFee = money(pos.qty * exec * FUTURES_FEE_RATE);
+      const grossExec = dir * (exec - pos.entryPrice) * pos.qty;
+      const payout = Math.max(0, money(effMargin(pos) + grossExec - closeFee));
+      const grossRef = money(dir * (ref - pos.refEntryPrice) * pos.qty);
+      const closeSlippage = money(Math.abs(ref - exec) * pos.qty);
+      const netPnl = money(payout - pos.margin - pos.openFee);
+      account.cash = money(account.cash + payout);
+      await saveCash(ctx, account.cash);
+      await db
+        .update(schema.futuresPositions)
+        .set({
+          status: "closed", closePrice: exec, closeFee,
+          grossPnl: grossRef, netPnl, closedMs: now,
+        })
+        .where(eq(schema.futuresPositions.id, pos.id));
+      await db.insert(schema.orders).values({
+        market: "futures", symbol: sym, side: pos.side, type: "market",
+        limitPrice: null, refPrice: ref, qty: pos.qty,
+        amountUsdt: money(pos.qty * exec),
+        leverage: pos.leverage, margin: pos.margin, status: "filled",
+        fillPrice: exec, fee: money(pos.openFee + closeFee),
+        slippageCost: money(pos.openSlippage + closeSlippage),
+        grossPnl: grossRef, fundingTotal: money(pos.fundingPaid),
+        netPnl, positionId: pos.id, note: "手动平仓",
+        createdMs: now, filledMs: now,
+      });
+      await insertBill(ctx, {
+        kind: "futures_close", symbol: sym,
+        description: `${sym} 永续平仓 ${pos.side === "long" ? "多" : "空"} ${pos.leverage}倍 @ ${exec}`,
+        // Event-based ledger entry: only this close's own fee and slippage.
+        // The open fee/slippage sit on the futures_open bill and funding on
+        // its own funding bills, so all bill nets sum to the equity change
+        // with nothing counted twice. (The close ORDER row still carries
+        // the position's cumulative totals.)
+        grossPnl: grossRef, fee: closeFee,
+        slippage: closeSlippage,
+        funding: 0, net: money(grossRef - closeFee - closeSlippage),
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `已平仓 @ ${exec}，净盈亏 ${netPnl >= 0 ? "+" : ""}${netPnl.toFixed(2)} USDT`,
+      };
+    },
+  }),
+
+  cancelOrder: defineAction({
+    description: "撤销一个挂单，并退回冻结的金额、保证金或持仓。",
+    request: z.object({ orderId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const market = await getMarket();
+      if (market) await runSettlement(ctx, market);
+      const account = await ensureAccount(ctx);
+      const rows = await db
+        .select()
+        .from(schema.orders)
+        .where(eq(schema.orders.id, args.orderId));
+      const order = rows[0];
+      if (!order || order.status !== "pending")
+        throw new Error("订单不存在或已经结束，无法撤销");
+      const sym = order.symbol as Sym;
+      if (order.market === "spot" && order.side === "buy") {
+        const refund = money(order.qty * (order.limitPrice ?? 0) + order.fee);
+        account.cash = money(account.cash + refund);
+        await saveCash(ctx, account.cash);
+      } else if (order.market === "spot" && order.side === "sell") {
+        await addHolding(ctx, sym, order.qty, order.refPrice ?? order.limitPrice ?? 0);
+      } else if (order.market === "futures") {
+        const refund = money((order.margin ?? 0) + order.fee);
+        account.cash = money(account.cash + refund);
+        await saveCash(ctx, account.cash);
+      }
+      await db
+        .update(schema.orders)
+        .set({ status: "cancelled", note: "已撤销，冻结已退回" })
+        .where(eq(schema.orders.id, order.id));
+      ctx.invalidateQueries();
+      return { ok: true, message: "挂单已撤销，冻结金额已退回" };
+    },
+  }),
+
+  resetAccount: defineAction({
+    description:
+      "重置模拟账户：把本轮成绩存入历史战绩，然后清仓清账、恢复 100,000 USDT 本金。",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const market = await getMarket();
+      if (market) await runSettlement(ctx, market);
+      const account = await ensureAccount(ctx);
+      const state = await buildState(ctx, market);
+      const allOrders = await db.select().from(schema.orders);
+      const allPos = await db.select().from(schema.futuresPositions);
+      const tradeCount = allOrders.filter(
+        (o) => o.status === "filled" || o.status === "liquidated",
+      ).length;
+      const liquidationCount = allPos.filter(
+        (p) => p.status === "liquidated",
+      ).length;
+      const now = Date.now();
+      await db.insert(schema.historyRounds).values({
+        finalEquity: state.account.totalEquity,
+        totalPnl: state.account.totalPnl,
+        tradeCount,
+        liquidationCount,
+        startedMs: account.roundStartedMs,
+        endedMs: now,
+      });
+      await db.delete(schema.orders);
+      await db.delete(schema.futuresPositions);
+      await db.delete(schema.spotHoldings);
+      await db.delete(schema.bills);
+      await db
+        .update(schema.accountState)
+        .set({
+          cash: INITIAL_CASH,
+          equityCurve: JSON.stringify([{ t: now, v: INITIAL_CASH }]),
+          lastFundingMs:
+            Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS,
+          lastCheckMs: now,
+          roundStartedMs: now,
+        })
+        .where(eq(schema.accountState.id, 1));
+      ctx.invalidateQueries();
+      return { ok: true, message: "已重置：本轮成绩已存入历史战绩，本金恢复 100,000 USDT" };
+    },
+  }),
+
+  settleCheck: defineAction({
+    description:
+      "定时结算检查：对未平仓仓位与挂单补做资金费结算、挂单成交判定和爆仓判定（每小时由定时任务调用）。",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      fills: z.number(),
+      liquidations: z.number(),
+      fundingEvents: z.number(),
+      checkedAtMs: z.number(),
+    }),
+    async handler(ctx) {
+      const market = await getMarket();
+      if (!market) {
+        return {
+          ok: false, fills: 0, liquidations: 0, fundingEvents: 0,
+          checkedAtMs: Date.now(),
+        };
+      }
+      const r = await runSettlement(ctx, market);
+      if (r.fills + r.liquidations + r.fundingEvents > 0) {
+        ctx.invalidateQueries();
+      }
+      return {
+        ok: true,
+        fills: r.fills,
+        liquidations: r.liquidations,
+        fundingEvents: r.fundingEvents,
+        checkedAtMs: Date.now(),
+      };
+    },
+  }),
+} satisfies ActionsModule;

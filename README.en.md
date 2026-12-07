@@ -19,6 +19,8 @@ A cryptocurrency paper-trading simulator wired to **real market data** with **vi
 | Desktop (Windows / macOS / Linux) | ✅ Runs locally, used in the browser (current release) |
 | Mobile (iOS / Android) | No native app yet; the UI is responsive and works in mobile browsers |
 
+> A mobile app may land in a later release if there is enough demand — feel free to open an Issue to nudge the project along.
+
 ## Screenshots
 
 | Desktop | Mobile |

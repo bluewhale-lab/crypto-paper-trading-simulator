@@ -21,6 +21,8 @@ A paper-trading simulator wired to **real market data** (Binance public API) wit
 | 桌面端（Windows / macOS / Linux） | ✅ 本地部署 + 浏览器使用（当前版本） |
 | 移动端（iOS / Android） | 暂未推出原生 App；界面已做响应式适配，可在手机浏览器中使用 |
 
+> 移动端若有呼声，后续版本会考虑推出；有需求欢迎在 Issues 留言催更。
+
 ## 界面
 
 | 桌面端 | 移动端 |

@@ -2,13 +2,13 @@
 
 中文 | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v0.2-blueviolet)
+![Version](https://img.shields.io/badge/version-v0.2.1-blueviolet)
 ![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
 ![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
 ![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-当前版本：**v0.2**（独立运行版：本机部署、浏览器打开使用）
+当前版本：**v0.2.1**（独立运行版：本机部署、浏览器打开使用。v0.2.1 为纯视觉更新：全新界面设计，功能与交易规则不变）
 
 接**真实行情**、用**虚拟资金**练手的加密货币模拟交易系统：现货 + USDT 永续合约，带滑点、手续费、动态爆仓价与资金费结算。行情是真的，钱是假的，规则按真实交易所的口径来。
 
@@ -20,7 +20,7 @@ A paper-trading simulator wired to **real market data** (Binance public API) wit
 | --- | --- |
 | ![桌面端](docs/screenshot-desktop.png) | ![移动端](docs/screenshot-mobile.png) |
 
-深色交易终端风格：左侧币种列表、中间 K 线（15m / 1h / 4h / 1d）、右侧下单面板，底部持仓 / 挂单 / 订单记录 / 账单 / 历史战绩。
+纯黑底 + 荧光青柠绿的深色交易终端：顶部资产卡（总资产大数字 + 净值曲线），下方行情卡集成币种横滑条、最新价、24h 统计、K 线（15m / 1h / 4h / 1d，带均线与成交量）、盘口深度与下单面板，再往下是持仓 / 挂单 / 订单记录 / 账单 / 历史战绩。大圆角卡片 + 胶囊按钮，手机端优先、桌面端三栏布局。
 
 ## 本地部署（standalone 版）
 
@@ -91,6 +91,12 @@ bun start
 ## 关于本项目
 
 本项目由作者独立完成需求定义与交易规则设计，使用 AI 工具辅助实现。它是一个用于学习和练手的作品：重点不在界面，而在把交易所的核心规则——滑点、手续费、爆仓判定、资金费、账单勾稽——按真实口径做对、算对。
+
+## 版本记录
+
+- **v0.2.1**（2026-12-07）：全新视觉设计——纯黑底 + 荧光青柠绿主色 + 玫红下跌色，大圆角卡片与胶囊按钮，币安黄旧配色移除；资产卡分层与总资产大数字排版、行情大卡整合、K 线留白与均线/成交量优化、圆角体系统一（大卡片 24px / 小卡片 18px / 弹窗 22px）；修复手机与桌面尺寸适配（网格防撑宽、24h 统计 2×2 排布、桌面三栏比例）。本次为纯视觉更新，交易功能与规则不变。另随平台版同步了盘口深度（买卖各 10 档）与 K 线成交量数据（只读行情）。
+- **v0.2**（2026-12-06）：独立运行版——剥离托管平台依赖，Bun 本地服务器 + 本地 SQLite，一键启动脚本（start.bat / start.sh），中英双语 README。
+- **v0.1**（2026-12-06）：首个公开版本——12 个交易对的现货与 USDT 永续合约模拟交易，含滑点、手续费、动态爆仓价、资金费结算与五项账单。
 
 ## 免责声明
 

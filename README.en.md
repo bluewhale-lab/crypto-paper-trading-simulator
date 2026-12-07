@@ -2,13 +2,13 @@
 
 [中文](README.md) | English
 
-![Version](https://img.shields.io/badge/version-v0.2-blueviolet)
+![Version](https://img.shields.io/badge/version-v0.2.1-blueviolet)
 ![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
 ![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
 ![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Current version: **v0.2** (standalone edition: runs on your own machine, used from your browser)
+Current version: **v0.2.1** (standalone edition: runs on your own machine, used from your browser. v0.2.1 is a visual-only update — features and trading rules unchanged)
 
 A cryptocurrency paper-trading simulator wired to **real market data** with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement. The prices are real, the money is fake, and the rules follow real-exchange conventions.
 
@@ -18,7 +18,7 @@ A cryptocurrency paper-trading simulator wired to **real market data** with **vi
 | --- | --- |
 | ![Desktop](docs/screenshot-desktop.png) | ![Mobile](docs/screenshot-mobile.png) |
 
-Dark trading-terminal UI: pair list on the left, candlestick chart in the middle (15m / 1h / 4h / 1d), order panel on the right, and positions / open orders / order history / bills / past rounds along the bottom.
+Dark trading terminal in pure black with a fluorescent lime-green accent: an asset card on top (large total-equity figure + equity curve), and below it a market card combining the pair strip, latest price, 24h stats, candlestick chart (15m / 1h / 4h / 1d, with moving averages and volume), order-book depth and the order panel, followed by positions / open orders / order history / bills / past rounds. Large rounded cards and capsule buttons; mobile-first, with a three-column layout on desktop.
 
 ## Run it locally (standalone)
 
@@ -89,6 +89,12 @@ Margin-ratio warnings come in two stages: yellow, then red. A position's maximum
 ## About this project
 
 The requirements and trading-rule design are the author's own; implementation was AI-assisted. It is a learning project: the point is not the UI, but getting the core exchange rules — slippage, fees, liquidation judgement, funding, and bill reconciliation — right, to the cent.
+
+## Changelog
+
+- **v0.2.1** (2026-12-07): A brand-new visual design — pure-black background, fluorescent lime-green primary color, magenta for down moves, large rounded cards and capsule buttons; the old Binance-yellow palette is gone. Asset-card layering with a large total-equity figure, an integrated market card, more breathing room in the candlestick chart with refined moving-average/volume rendering, and a unified corner-radius system (24px large cards / 18px small cards / 22px dialogs). Also fixes mobile and desktop sizing (anti-overflow grid tracks, 2x2 24h stats, rebalanced three-column desktop layout). Visual-only update: features and trading rules unchanged. Also synced from the platform edition: order-book depth (10 levels per side) and candle volume data (read-only market data).
+- **v0.2** (2026-12-06): Standalone edition — no hosting-platform dependency; Bun local server + local SQLite, one-click start scripts (start.bat / start.sh), bilingual README.
+- **v0.1** (2026-12-06): First public release — spot and USDT-margined perpetual paper trading across 12 pairs, with slippage, fees, dynamic liquidation prices, funding settlement and five-line bills.
 
 ## Disclaimer
 

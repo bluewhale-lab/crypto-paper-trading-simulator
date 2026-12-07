@@ -1,4 +1,4 @@
-// 虚拟币模拟交易所 — 深色交易终端界面。
+// 虚拟币模拟交易所 — 币安 / OKX 风格的深色交易界面（移动端优先）。
 // 行情与账户状态全部来自服务端 refresh 动作（60 秒自动刷新）；
 // 下单、平仓、撤单、重置都走服务端动作，前端只做展示与预计值计算。
 
@@ -15,10 +15,12 @@ type Ticker = State["tickers"][number];
 type Position = State["positions"][number];
 type Candle = ApiResponse<typeof api, "getKlines">["candles"][number];
 
-const UP = "#16c784";
-const DOWN = "#ea3943";
-const ACCENT = "#38bdf8";
-const WARN = "#f0b90b";
+const UP = "#b8f135";
+const DOWN = "#ff4d7e";
+const ACCENT = "#b8f135";
+const WARN = "#b8f135";
+const MA7_COLOR = "#e8e8ee";
+const MA25_COLOR = "#9a9aa6";
 
 const SYMBOLS = [
   "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE",
@@ -31,6 +33,12 @@ const INTERVALS = [
   { key: "1d", label: "日线" },
 ] as const;
 type IntervalKey = (typeof INTERVALS)[number]["key"];
+const INTERVAL_MS: Record<IntervalKey, number> = {
+  "15m": 900_000,
+  "1h": 3_600_000,
+  "4h": 14_400_000,
+  "1d": 86_400_000,
+};
 
 // ------------------------------------------------------------ formatting
 
@@ -80,122 +88,335 @@ function pnlColor(v: number): string {
 
 // ---------------------------------------------------------------- charts
 
-function KlineChart({ candles, priceDec }: { candles: Candle[]; priceDec: number }) {
+function smaAt(candles: Candle[], period: number, i: number): number | null {
+  if (i < period - 1) return null;
+  let sum = 0;
+  for (let j = i - period + 1; j <= i; j++) sum += candles[j]?.c ?? 0;
+  return sum / period;
+}
+
+type CostLine = { price: number; label: string; color: string };
+type TradeMarker = { t: number; buy: boolean; text: string };
+
+function KlineChart({
+  candles,
+  priceDec,
+  costLines = [],
+  markers = [],
+  intervalMs = 900_000,
+  chartKey = "",
+  fill = false,
+}: {
+  candles: Candle[];
+  priceDec: number;
+  costLines?: CostLine[];
+  markers?: TradeMarker[];
+  intervalMs?: number;
+  chartKey?: string;
+  /** Fill the parent box (fullscreen overlay) instead of a fixed height. */
+  fill?: boolean;
+}) {
+  const [picked, setPicked] = useState<TradeMarker | null>(null);
+  useEffect(() => {
+    setPicked(null);
+  }, [chartKey]);
   const W = 720;
   const H = 300;
-  const VOL_H = 36;
+  const VOL_H = 40;
   if (candles.length === 0) {
     return (
-      <div className="flex h-[240px] items-center justify-center text-sm text-[var(--dim)]">
+      <div
+        className={`flex items-center justify-center text-sm text-[var(--dim)] ${
+          fill ? "h-full" : "h-[240px]"
+        }`}
+      >
         K 线加载中…
       </div>
     );
   }
   let min = Infinity;
   let max = -Infinity;
+  let maxVol = 0;
   for (const c of candles) {
     if (c.l < min) min = c.l;
     if (c.h > max) max = c.h;
+    if (c.v > maxVol) maxVol = c.v;
   }
-  const pad = (max - min) * 0.07 || max * 0.01 || 1;
+  const pad = (max - min) * 0.12 || max * 0.01 || 1;
   min -= pad;
   max += pad;
-  const plotH = H - VOL_H - 8;
+  const plotH = H - VOL_H - 10;
   const y = (v: number) => ((max - v) / (max - min)) * plotH;
   const step = W / candles.length;
   const bodyW = Math.max(1.5, step * 0.6);
   const last = candles[candles.length - 1];
   const gridVals = [0.25, 0.5, 0.75].map((f) => min + (max - min) * f);
+  const maLine = (period: number) => {
+    const pts: string[] = [];
+    for (let i = 0; i < candles.length; i++) {
+      const v = smaAt(candles, period, i);
+      if (v != null) pts.push(`${(i * step + step / 2).toFixed(1)},${y(v).toFixed(1)}`);
+    }
+    return pts.join(" ");
+  };
+  const lastMa7 = smaAt(candles, 7, candles.length - 1);
+  const lastMa25 = smaAt(candles, 25, candles.length - 1);
   return (
-    <svg
-      viewBox={`0 0 ${W} ${H}`}
-      className="block h-[240px] w-full sm:h-[300px]"
-      preserveAspectRatio="none"
-      role="img"
-      aria-label="K 线图"
-    >
-      {gridVals.map((v, i) => (
-        <g key={i}>
-          <line x1={0} x2={W} y1={y(v)} y2={y(v)} stroke="#1c2530" strokeWidth={0.7} />
-        </g>
-      ))}
-      {candles.map((c, i) => {
-        const x = i * step + step / 2;
-        const up = c.c >= c.o;
-        const color = up ? UP : DOWN;
-        return (
-          <g key={c.t}>
-            <line
-              x1={x} x2={x} y1={y(c.h)} y2={y(c.l)}
-              stroke={color} strokeWidth={1}
-            />
-            <rect
-              x={x - bodyW / 2}
-              y={y(Math.max(c.o, c.c))}
-              width={bodyW}
-              height={Math.max(1, Math.abs(y(c.o) - y(c.c)))}
-              fill={color}
-            />
+    <div className={fill ? "flex h-full min-h-0 min-w-0 flex-col" : "min-w-0"}>
+      <div className="num mb-1 flex flex-wrap gap-x-4 text-[11px] text-[var(--dim)]">
+        <span>
+          MA7{" "}
+          <span style={{ color: MA7_COLOR }}>
+            {lastMa7 != null ? fmtPrice(lastMa7, priceDec) : "—"}
+          </span>
+        </span>
+        <span>
+          MA25{" "}
+          <span style={{ color: MA25_COLOR }}>
+            {lastMa25 != null ? fmtPrice(lastMa25, priceDec) : "—"}
+          </span>
+        </span>
+        {costLines.map((cl, i) => (
+          <span key={`lg${i}`} style={{ color: cl.color }}>
+            {`┄ ${cl.label} ${fmtPrice(cl.price, priceDec)}`}
+          </span>
+        ))}
+      </div>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className={
+          fill
+            ? "block min-h-0 w-full max-w-full flex-1"
+            : "block h-[240px] w-full max-w-full sm:h-[300px]"
+        }
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="K 线图（含 MA7 与 MA25 均线）"
+      >
+        {gridVals.map((v, i) => (
+          <g key={i}>
+            <line x1={0} x2={W} y1={y(v)} y2={y(v)} stroke="rgba(255,255,255,0.05)" strokeWidth={0.7} />
           </g>
-        );
-      })}
-      {last && (
-        <line
-          x1={0} x2={W} y1={y(last.c)} y2={y(last.c)}
-          stroke={ACCENT} strokeWidth={0.8} strokeDasharray="4 4" opacity={0.7}
-        />
+        ))}
+        {candles.map((c, i) => {
+          const x = i * step + step / 2;
+          const up = c.c >= c.o;
+          const color = up ? UP : DOWN;
+          const volH = maxVol > 0 ? (c.v / maxVol) * (VOL_H - 4) : 0;
+          return (
+            <g key={c.t}>
+              <line
+                x1={x} x2={x} y1={y(c.h)} y2={y(c.l)}
+                stroke={color} strokeWidth={1}
+              />
+              <rect
+                x={x - bodyW / 2}
+                y={y(Math.max(c.o, c.c))}
+                width={bodyW}
+                height={Math.max(1, Math.abs(y(c.o) - y(c.c)))}
+                fill={color}
+              />
+              <rect
+                x={x - bodyW / 2}
+                y={H - volH}
+                width={bodyW}
+                height={Math.max(0.5, volH)}
+                fill={color}
+                opacity={0.38}
+              />
+            </g>
+          );
+        })}
+        <polyline points={maLine(7)} fill="none" stroke={MA7_COLOR} strokeWidth={1} opacity={0.65} />
+        <polyline points={maLine(25)} fill="none" stroke={MA25_COLOR} strokeWidth={1} opacity={0.55} />
+        {last && (
+          <line
+            x1={0} x2={W} y1={y(last.c)} y2={y(last.c)}
+            stroke={ACCENT} strokeWidth={0.8} strokeDasharray="4 4" opacity={0.7}
+          />
+        )}
+        {costLines.map((cl, i) => {
+          if (cl.price < min || cl.price > max) return null;
+          const yy = y(cl.price);
+          return (
+            <g key={`cl${i}`}>
+              <line
+                x1={0} x2={W} y1={yy} y2={yy}
+                stroke={cl.color} strokeWidth={1} strokeDasharray="7 4" opacity={0.9}
+              />
+              <text
+                x={W - 6} y={yy - 4} textAnchor="end"
+                fill={cl.color} fontSize={10.5} className="num"
+              >
+                {`${cl.label} ${fmtPrice(cl.price, priceDec)}`}
+              </text>
+            </g>
+          );
+        })}
+        {(() => {
+          const perCandle = new Map<number, number>();
+          return markers.flatMap((m, mi) => {
+            const idx = candles.findIndex(
+              (c) => m.t >= c.t && m.t < c.t + intervalMs,
+            );
+            if (idx < 0) return [];
+            const c = candles[idx];
+            if (!c) return [];
+            const seen = perCandle.get(idx) ?? 0;
+            perCandle.set(idx, seen + 1);
+            const x = idx * step + step / 2;
+            const color = m.buy ? UP : DOWN;
+            const cy = m.buy
+              ? Math.min(y(c.l) + 13 + seen * 15, plotH - 8)
+              : Math.max(y(c.h) - 13 - seen * 15, 10);
+            return [
+              <g
+                key={`mk${mi}`}
+                onClick={() => setPicked(m)}
+                style={{ cursor: "pointer" }}
+                role="button"
+                aria-label={`成交标记：${m.text}`}
+              >
+                <title>{m.text}</title>
+                <circle cx={x} cy={cy} r={8} fill={color} stroke="#000000" strokeWidth={1.2} />
+                <text
+                  x={x} y={cy + 3.5} textAnchor="middle"
+                  fill="#ffffff" fontSize={9.5} fontWeight={700}
+                >
+                  {m.buy ? "B" : "S"}
+                </text>
+              </g>,
+            ];
+          });
+        })()}
+        {gridVals.map((v, i) => (
+          <text
+            key={`t${i}`} x={6} y={y(v) - 3}
+            fill="#8a8a93" fontSize={10} className="num"
+          >
+            {fmtPrice(v, priceDec)}
+          </text>
+        ))}
+        {last && (
+          <text x={6} y={H - VOL_H - 14} fill="#8a8a93" fontSize={10} className="num">
+            {`最新 ${fmtPrice(last.c, priceDec)}`}
+          </text>
+        )}
+      </svg>
+      {picked && (
+        <p className="num mt-1 text-[11px]" style={{ color: picked.buy ? UP : DOWN }}>
+          {picked.text}
+          <span className="ml-2 text-[var(--dim)]">（点其他标记可切换）</span>
+        </p>
       )}
-      {gridVals.map((v, i) => (
-        <text
-          key={`t${i}`} x={6} y={y(v) - 3}
-          fill="#8b98a5" fontSize={10} className="num"
-        >
-          {fmtPrice(v, priceDec)}
-        </text>
-      ))}
-      {last && (
-        <text x={6} y={H - 10} fill="#8b98a5" fontSize={10} className="num">
-          {`最新 ${fmtPrice(last.c, priceDec)}`}
-        </text>
-      )}
-    </svg>
+    </div>
   );
 }
 
 function EquityChart({ curve }: { curve: { t: number; v: number }[] }) {
   const W = 720;
-  const H = 72;
+  const H = 96;
+  const TOP = 15;
+  const BOT = 13;
   if (curve.length < 2) {
     return (
-      <div className="flex h-[72px] items-center text-xs text-[var(--dim)]">
+      <div className="flex h-[96px] items-center text-xs text-[var(--dim)]">
         净值曲线积累中（每分钟记录一次总资产）
       </div>
     );
   }
   let min = Infinity;
   let max = -Infinity;
-  for (const p of curve) {
-    if (p.v < min) min = p.v;
-    if (p.v > max) max = p.v;
-  }
+  let minI = 0;
+  let maxI = 0;
+  curve.forEach((p, i) => {
+    if (p.v < min) {
+      min = p.v;
+      minI = i;
+    }
+    if (p.v > max) {
+      max = p.v;
+      maxI = i;
+    }
+  });
   const pad = (max - min) * 0.15 || 100;
   min -= pad;
   max += pad;
   const x = (i: number) => (i / (curve.length - 1)) * W;
-  const y = (v: number) => H - ((v - min) / (max - min)) * H;
-  const pts = curve.map((p, i) => `${x(i)},${y(p.v)}`).join(" ");
-  const lastV = curve[curve.length - 1]?.v ?? 0;
-  const color = lastV >= 100000 ? UP : DOWN;
+  const y = (v: number) => TOP + (1 - (v - min) / (max - min)) * (H - TOP - BOT);
+  // Catmull-Rom → cubic Bézier smoothing so the line flows like the
+  // reference design instead of jagged straight segments.
+  const pts = curve.map((p, i) => ({ x: x(i), y: y(p.v) }));
+  let d = `M ${pts[0]?.x ?? 0},${(pts[0]?.y ?? 0).toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)] ?? pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)] ?? p2;
+    if (!p0 || !p1 || !p2 || !p3) continue;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+  }
+  const area = `${d} L ${W},${H} L 0,${H} Z`;
+  const lastP = pts[pts.length - 1];
+  const hiP = pts[maxI];
+  const loP = pts[minI];
+  const hiV = curve[maxI]?.v ?? 0;
+  const loV = curve[minI]?.v ?? 0;
+  const anchor = (px: number) => (px > W * 0.78 ? "end" : px < W * 0.12 ? "start" : "middle");
   return (
     <svg
       viewBox={`0 0 ${W} ${H}`}
-      className="block h-[72px] w-full"
+      className="block h-[96px] w-full max-w-full"
       preserveAspectRatio="none"
       role="img"
       aria-label="净值变化曲线"
     >
-      <polygon points={`0,${H} ${pts} ${W},${H}`} fill={color} opacity={0.05} />
-      <polyline points={pts} fill="none" stroke={color} strokeWidth={1.4} />
+      <defs>
+        <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={UP} stopOpacity={0.26} />
+          <stop offset="55%" stopColor={UP} stopOpacity={0.08} />
+          <stop offset="100%" stopColor={UP} stopOpacity={0} />
+        </linearGradient>
+        <pattern id="eqDots" width="7" height="7" patternUnits="userSpaceOnUse">
+          <circle cx="1.2" cy="1.2" r="1.1" fill={UP} opacity={0.35} />
+        </pattern>
+        <clipPath id="eqClip">
+          <path d={area} />
+        </clipPath>
+      </defs>
+      <path d={area} fill="url(#eqFill)" />
+      <g clipPath="url(#eqClip)">
+        <rect x={0} y={0} width={W} height={H} fill="url(#eqDots)" opacity={0.5} />
+      </g>
+      <path
+        d={d}
+        fill="none"
+        stroke={UP}
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        style={{ filter: "drop-shadow(0 0 6px rgba(184,241,53,0.5))" }}
+      />
+      {hiP && (
+        <text
+          x={hiP.x} y={Math.max(9, hiP.y - 5)} textAnchor={anchor(hiP.x)}
+          fill={UP} fontSize={10} className="num"
+        >
+          {fmtMoney(hiV)}
+        </text>
+      )}
+      {loP && (
+        <text
+          x={loP.x} y={Math.min(H - 1, loP.y + 11)} textAnchor={anchor(loP.x)}
+          fill="var(--dim)" fontSize={10} className="num"
+        >
+          {fmtMoney(loV)}
+        </text>
+      )}
+      {lastP && <circle cx={lastP.x} cy={lastP.y} r={3} fill={UP} stroke="#000000" strokeWidth={1.2} />}
     </svg>
   );
 }
@@ -206,9 +427,9 @@ function Toast({ toast }: { toast: { kind: "ok" | "err"; text: string } | null }
   if (!toast) return null;
   return (
     <div
-      className="fixed inset-x-0 bottom-5 z-50 mx-auto w-fit max-w-[92vw] rounded-lg border px-4 py-2.5 text-sm shadow-xl"
+      className="toast-in fixed inset-x-0 bottom-6 z-50 mx-auto w-fit max-w-[92vw] rounded-full border px-5 py-2.5 text-sm shadow-2xl"
       style={{
-        background: "#11161d",
+        background: "#1c1c1f",
         borderColor: toast.kind === "ok" ? UP : DOWN,
         color: "var(--text)",
       }}
@@ -233,6 +454,57 @@ function useToast(): [
   return [toast, show];
 }
 
+// ------------------------------------------------------------------ icons
+
+function ExpandIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+      <path d="M16 3h3a2 2 0 0 1 2 2v3" />
+      <path d="M8 21H5a2 2 0 0 1-2-2v-3" />
+      <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+    </svg>
+  );
+}
+
+function CloseIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+      <path d="M18 6 6 18" />
+      <path d="m6 6 12 12" />
+    </svg>
+  );
+}
+
+function RotateIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  );
+}
+
+function RefreshIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  );
+}
+
+function ChevronIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden
+      style={{ transform: open ? "rotate(180deg)" : undefined, transition: "transform 0.15s" }}
+    >
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
 // ------------------------------------------------------------- order panel
 
 function Seg<T extends string>({
@@ -247,7 +519,11 @@ function Seg<T extends string>({
   ariaLabel: string;
 }) {
   return (
-    <div className="flex gap-1" role="group" aria-label={ariaLabel}>
+    <div
+      className="flex rounded-full bg-[#000000] p-1"
+      role="group"
+      aria-label={ariaLabel}
+    >
       {options.map((o) => {
         const active = o.key === value;
         return (
@@ -256,11 +532,47 @@ function Seg<T extends string>({
             type="button"
             onClick={() => onChange(o.key)}
             aria-pressed={active}
-            className="min-h-[36px] flex-1 rounded-md border px-2 text-sm font-medium transition-colors"
+            className="min-h-[34px] flex-1 rounded-full px-2 text-sm font-medium transition-all active:scale-[0.97]"
             style={{
-              borderColor: active ? (o.color ?? ACCENT) : "var(--border)",
-              background: active ? "rgba(56,189,248,0.10)" : "transparent",
-              color: active ? (o.color ?? "var(--text)") : "var(--dim)",
+              background: active ? "var(--surface2)" : "transparent",
+              color: active ? (o.color ?? ACCENT) : "var(--dim)",
+            }}
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Binance-style buy/sell big color blocks. */
+function SideSwitch<T extends string>({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  options: { key: T; label: string; color: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  ariaLabel: string;
+}) {
+  return (
+    <div className="flex gap-2" role="group" aria-label={ariaLabel}>
+      {options.map((o) => {
+        const active = o.key === value;
+        return (
+          <button
+            key={o.key}
+            type="button"
+            onClick={() => onChange(o.key)}
+            aria-pressed={active}
+            className="min-h-[44px] flex-1 rounded-full text-[15px] font-semibold transition-all active:scale-[0.97]"
+            style={{
+              background: active ? o.color : "var(--surface2)",
+              color: active ? (o.color === UP ? "#000000" : "#ffffff") : "var(--dim)",
+              opacity: active ? 1 : 0.8,
             }}
           >
             {o.label}
@@ -272,7 +584,7 @@ function Seg<T extends string>({
 }
 
 const inputCls =
-  "num w-full rounded-md border border-[var(--border)] bg-[#0a0e13] px-2.5 py-2 text-right text-[15px] text-[var(--text)] outline-none focus:border-[#38bdf8]";
+  "num w-full rounded-full border border-[var(--border)] bg-[#000000] px-4 py-2.5 text-right text-[15px] text-[var(--text)] outline-none transition-colors placeholder:text-[#55555e] focus:border-[#b8f135]";
 
 function OrderPanel({
   state,
@@ -416,14 +728,14 @@ function OrderPanel({
   };
 
   const pctButtons = (onPick: (f: number) => void) => (
-    <div className="flex gap-1">
+    <div className="flex rounded-full bg-[#000000] p-1" role="group" aria-label="按比例快捷填入">
       {[0.25, 0.5, 0.75, 1].map((f) => (
         <button
           key={f}
           type="button"
           aria-label={`使用 ${f * 100}%`}
           onClick={() => onPick(f)}
-          className="min-h-[30px] flex-1 rounded border border-[var(--border)] text-xs text-[var(--dim)] hover:text-[var(--text)]"
+          className="min-h-[30px] flex-1 rounded-full text-xs text-[var(--dim)] transition-all hover:bg-[var(--surface2)] hover:text-[var(--text)] active:scale-[0.95]"
         >
           {f * 100}%
         </button>
@@ -432,7 +744,7 @@ function OrderPanel({
   );
 
   return (
-    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+    <div className="min-w-0 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4">
       <Seg
         ariaLabel="交易类型"
         value={mode}
@@ -444,8 +756,8 @@ function OrderPanel({
       />
 
       {mode === "spot" && (
-        <div className="mt-3 space-y-3">
-          <Seg
+        <div className="fade-slide mt-4 space-y-4">
+          <SideSwitch
             ariaLabel="现货方向"
             value={spotSide}
             onChange={setSpotSide}
@@ -524,7 +836,11 @@ function OrderPanel({
               </div>
             </div>
           )}
-          <div className="space-y-1 rounded-md bg-[#0a0e13] px-2.5 py-2 text-xs text-[var(--dim)]">
+          <div className="space-y-1.5 rounded-[var(--radius)] bg-[#000000] px-3.5 py-3 text-xs text-[var(--dim)]">
+            <div className="flex justify-between">
+              <span>可用余额</span>
+              <span className="num text-[var(--text)]">{fmtMoney(cash)} USDT</span>
+            </div>
             <div className="flex justify-between">
               <span>{spotType === "market" ? "预计成交价（含滑点）" : "成交价（限价）"}</span>
               <span className="num text-[var(--text)]">{spotExec > 0 ? fmtPrice(spotExec, priceDec) : "—"}</span>
@@ -542,8 +858,11 @@ function OrderPanel({
             type="button"
             onClick={submitSpot}
             disabled={spotMut.isPending}
-            className="min-h-[44px] w-full rounded-md text-[15px] font-semibold text-white disabled:opacity-50"
-            style={{ background: spotSide === "buy" ? UP : DOWN }}
+            className="min-h-[50px] w-full rounded-full text-base font-bold disabled:opacity-40 transition-all active:scale-[0.98]"
+            style={{
+              background: spotSide === "buy" ? UP : DOWN,
+              color: spotSide === "buy" ? "#000000" : "#ffffff",
+            }}
           >
             {spotMut.isPending ? "提交中…" : `${spotSide === "buy" ? "买入" : "卖出"} ${symbol}`}
           </button>
@@ -551,14 +870,14 @@ function OrderPanel({
       )}
 
       {mode === "futures" && (
-        <div className="mt-3 space-y-3">
-          <Seg
+        <div className="fade-slide mt-4 space-y-4">
+          <SideSwitch
             ariaLabel="合约方向"
             value={futSide}
             onChange={setFutSide}
             options={[
-              { key: "long", label: "做多", color: UP },
-              { key: "short", label: "做空", color: DOWN },
+              { key: "long", label: "开多", color: UP },
+              { key: "short", label: "开空", color: DOWN },
             ]}
           />
           <Seg
@@ -571,33 +890,22 @@ function OrderPanel({
             ]}
           />
           <div>
-            <label htmlFor="fut-lev" className="mb-1 flex justify-between text-xs text-[var(--dim)]">
+            <span className="mb-1 flex justify-between text-xs text-[var(--dim)]">
               <span>杠杆（逐仓）</span>
-              <span className="num text-[var(--text)]">{leverage} 倍</span>
-            </label>
-            <input
-              id="fut-lev"
-              {...FIELDS.placeFuturesOrder.leverage}
-              type="range"
-              min={1}
-              max={20}
-              step={1}
-              value={leverage}
-              onChange={(e) => setLeverage(Number(e.target.value))}
-              className="w-full accent-[#38bdf8]"
-              aria-label="杠杆倍数"
-            />
-            <div className="flex gap-1">
-              {[1, 5, 10, 15, 20].map((l) => (
+              <span className="num" style={{ color: ACCENT }}>{leverage} 倍</span>
+            </span>
+            <div className="flex gap-1.5" role="group" aria-label="杠杆倍数">
+              {[1, 2, 3, 5, 10, 15, 20].map((l) => (
                 <button
                   key={l}
                   type="button"
                   aria-label={`${l}倍杠杆`}
+                  aria-pressed={leverage === l}
                   onClick={() => setLeverage(l)}
-                  className="min-h-[30px] flex-1 rounded border text-xs"
+                  className="min-h-[34px] flex-1 rounded-full text-[13px] font-semibold transition-all active:scale-[0.93]"
                   style={{
-                    borderColor: leverage === l ? ACCENT : "var(--border)",
-                    color: leverage === l ? ACCENT : "var(--dim)",
+                    background: leverage === l ? ACCENT : "var(--surface2)",
+                    color: leverage === l ? "#000000" : "var(--dim)",
                   }}
                 >
                   {l}×
@@ -647,7 +955,11 @@ function OrderPanel({
               )}
             </div>
           </div>
-          <div className="space-y-1 rounded-md bg-[#0a0e13] px-2.5 py-2 text-xs text-[var(--dim)]">
+          <div className="space-y-1.5 rounded-[var(--radius)] bg-[#000000] px-3.5 py-3 text-xs text-[var(--dim)]">
+            <div className="flex justify-between">
+              <span>可用余额</span>
+              <span className="num text-[var(--text)]">{fmtMoney(cash)} USDT</span>
+            </div>
             <div className="flex justify-between">
               <span>{futType === "market" ? "预计开仓价（含滑点）" : "开仓价（限价）"}</span>
               <span className="num text-[var(--text)]">{futExec > 0 ? fmtPrice(futExec, priceDec) : "—"}</span>
@@ -656,6 +968,12 @@ function OrderPanel({
               <span>名义价值 / 数量</span>
               <span className="num text-[var(--text)]">
                 {futNotional > 0 ? `${fmtMoney(futNotional)} / ${fmtQty(futEstQty, qtyDec)}` : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>所需保证金（含开仓手续费）</span>
+              <span className="num text-[var(--text)]">
+                {marginNum > 0 ? `${fmtMoney(marginNum + futEstFee)} USDT` : "—"}
               </span>
             </div>
             <div className="flex justify-between">
@@ -673,8 +991,11 @@ function OrderPanel({
             type="button"
             onClick={submitFutures}
             disabled={futMut.isPending}
-            className="min-h-[44px] w-full rounded-md text-[15px] font-semibold text-white disabled:opacity-50"
-            style={{ background: futSide === "long" ? UP : DOWN }}
+            className="min-h-[50px] w-full rounded-full text-base font-bold disabled:opacity-40 transition-all active:scale-[0.98]"
+            style={{
+              background: futSide === "long" ? UP : DOWN,
+              color: futSide === "long" ? "#000000" : "#ffffff",
+            }}
           >
             {futMut.isPending
               ? "提交中…"
@@ -689,12 +1010,144 @@ function OrderPanel({
   );
 }
 
+// -------------------------------------------------------------- order book
+
+type DepthData = ApiResponse<typeof api, "getDepth">;
+
+function DepthBook({
+  symbol,
+  ticker,
+}: {
+  symbol: string;
+  ticker: Ticker | undefined;
+}) {
+  const [open, setOpen] = useState(true);
+  const depthQ = useQuery({
+    queryKey: ["depth", symbol],
+    queryFn: () =>
+      api.getDepth({ symbol: symbol as (typeof SYMBOLS)[number] }),
+    refetchInterval: 60000,
+  });
+  const priceDec = ticker?.priceDec ?? 2;
+  const qtyDec = Math.max(ticker?.qtyDec ?? 4, 2);
+  const data: DepthData | undefined = depthQ.data;
+  // Show the best 7 levels per side (the action returns 10).
+  const asks = data ? data.asks.slice(0, 7) : [];
+  const bids = data ? data.bids.slice(0, 7) : [];
+  const asksDesc = [...asks].reverse();
+  const maxQty = Math.max(1e-12, ...asks.map((a) => a.qty), ...bids.map((b) => b.qty));
+  const bestAsk = asks[0];
+  const bestBid = bids[0];
+  const spread =
+    bestAsk && bestBid ? bestAsk.price - bestBid.price : null;
+  const sourceLabel =
+    data?.source === "binance"
+      ? "币安"
+      : data?.source === "bybit"
+        ? "Bybit"
+        : data?.source === "okx"
+          ? "OKX"
+          : "";
+
+  const row = (
+    lv: { price: number; qty: number },
+    side: "ask" | "bid",
+    i: number,
+  ) => (
+    <div
+      key={`${side}${i}`}
+      className="num relative flex items-center justify-between px-1 py-px text-[11px] leading-[15px]"
+    >
+      <span
+        className="absolute inset-y-0 right-0"
+        style={{
+          width: `${Math.max(2, (lv.qty / maxQty) * 100)}%`,
+          background:
+            side === "ask" ? "rgba(255,77,126,0.13)" : "rgba(184,241,53,0.13)",
+        }}
+        aria-hidden
+      />
+      <span className="relative" style={{ color: side === "ask" ? DOWN : UP }}>
+        {fmtPrice(lv.price, priceDec)}
+      </span>
+      <span className="relative text-[var(--text)]">
+        {fmtQty(lv.qty, qtyDec)}
+      </span>
+    </div>
+  );
+
+  return (
+    <section
+      aria-label="盘口深度"
+      className="min-w-0 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        aria-label={open ? "收起盘口" : "展开盘口"}
+        className="flex w-full items-center justify-between gap-2 px-0.5 text-left"
+      >
+        <span className="flex items-baseline gap-2">
+          <span className="text-[13px] font-semibold">盘口</span>
+          <span
+            className="num text-[13px] font-semibold"
+            style={{ color: ticker ? pnlColor(ticker.changePct) : "var(--text)" }}
+          >
+            {ticker ? fmtPrice(ticker.price, priceDec) : "—"}
+          </span>
+        </span>
+        <span className="flex items-center gap-1.5 text-[11px] text-[var(--dim)]">
+          {sourceLabel ? `来源 ${sourceLabel}` : ""}
+          <ChevronIcon open={open} />
+        </span>
+      </button>
+      {open && (
+        <>
+          <div className="num flex justify-between px-1 text-[10px] leading-4 text-[var(--dim)]">
+            <span>价格 (USDT)</span>
+            <span>数量 ({symbol})</span>
+          </div>
+          {depthQ.isPending && (
+            <p className="py-4 text-center text-xs text-[var(--dim)]">盘口加载中…</p>
+          )}
+          {depthQ.error && !data && (
+            <p className="py-4 text-center text-xs" style={{ color: DOWN }}>
+              盘口加载失败，稍后自动重试
+            </p>
+          )}
+          {data && (
+            <>
+              <div>{asksDesc.map((lv, i) => row(lv, "ask", i))}</div>
+              <div className="my-0.5 flex flex-wrap items-baseline gap-x-2.5 border-y border-[var(--border)] px-1 py-1">
+                <span
+                  className="num text-[15px] font-semibold"
+                  style={{ color: ticker ? pnlColor(ticker.changePct) : "var(--text)" }}
+                >
+                  {ticker ? fmtPrice(ticker.price, priceDec) : "—"}
+                </span>
+                <span className="num text-[10px] text-[var(--dim)]">
+                  价差 {spread != null ? fmtPrice(spread, priceDec) : "—"}
+                  {spread != null && ticker && ticker.price > 0
+                    ? ` (${((spread / ticker.price) * 100).toFixed(3)}%)`
+                    : ""}
+                </span>
+              </div>
+              <div>{bids.map((lv, i) => row(lv, "bid", i))}</div>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 // ------------------------------------------------------------ bottom tabs
 
 const ORDER_STATUS: Record<string, { label: string; color: string }> = {
   pending: { label: "挂单中", color: WARN },
   filled: { label: "已成交", color: UP },
-  cancelled: { label: "已撤销", color: "#8b98a5" },
+  cancelled: { label: "已撤销", color: "#8a8a93" },
   liquidated: { label: "已爆仓", color: DOWN },
 };
 const BILL_KIND: Record<string, string> = {
@@ -732,8 +1185,12 @@ function BottomTabs({
     { key: "history" as const, label: "历史战绩" },
   ];
   return (
-    <section className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex gap-1 overflow-x-auto border-b border-[var(--border)] px-2 pt-2" role="tablist" aria-label="持仓与记录">
+    <section className="mt-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-2.5 sm:p-3">
+      <div
+        className="flex gap-1 overflow-x-auto rounded-full bg-[#000000] p-1"
+        role="tablist"
+        aria-label="持仓与记录"
+      >
         {tabs.map((t) => (
           <button
             key={t.key}
@@ -741,17 +1198,17 @@ function BottomTabs({
             role="tab"
             aria-selected={tab === t.key}
             onClick={() => setTab(t.key)}
-            className="min-h-[38px] whitespace-nowrap rounded-t-md px-3 text-sm"
+            className="min-h-[36px] flex-1 whitespace-nowrap rounded-full px-2 text-[13px] font-medium transition-all active:scale-[0.96] sm:px-3"
             style={{
-              color: tab === t.key ? ACCENT : "var(--dim)",
-              borderBottom: tab === t.key ? `2px solid ${ACCENT}` : "2px solid transparent",
+              background: tab === t.key ? ACCENT : "transparent",
+              color: tab === t.key ? "#000000" : "var(--dim)",
             }}
           >
             {t.label}
           </button>
         ))}
       </div>
-      <div className="p-3">
+      <div key={tab} className="fade-slide p-1.5 pt-3 sm:p-2 sm:pt-3">
         {tab === "positions" && (
           <div className="space-y-3">
             {state.positions.length === 0 && state.holdings.length === 0 && (
@@ -765,14 +1222,17 @@ function BottomTabs({
               return (
                 <article
                   key={p.id}
-                  className="rounded-md border border-[var(--border)] bg-[var(--surface2)] p-3"
+                  className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-[15px] font-semibold">{p.symbol}/USDT 永续</span>
                       <span
-                        className="rounded px-1.5 py-0.5 text-xs font-medium text-white"
-                        style={{ background: p.side === "long" ? UP : DOWN }}
+                        className="rounded-full px-2 py-0.5 text-xs font-semibold"
+                        style={{
+                          background: p.side === "long" ? UP : DOWN,
+                          color: p.side === "long" ? "#000000" : "#ffffff",
+                        }}
                       >
                         {p.side === "long" ? "多" : "空"} {p.leverage}×
                       </span>
@@ -785,7 +1245,7 @@ function BottomTabs({
                     <button
                       type="button"
                       onClick={() => onClosePosition(p)}
-                      className="min-h-[36px] rounded-md border border-[var(--border)] px-3 text-sm text-[var(--text)] hover:border-[#ea3943] hover:text-[#ea3943]"
+                      className="min-h-[36px] rounded-full border border-[var(--border)] px-4 text-sm text-[var(--text)] transition-all hover:border-[#ff4d7e] hover:text-[#ff4d7e] active:scale-[0.96]"
                     >
                       一键平仓
                     </button>
@@ -809,7 +1269,7 @@ function BottomTabs({
               return (
                 <article
                   key={h.symbol}
-                  className="rounded-md border border-[var(--border)] bg-[var(--surface2)] p-3"
+                  className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] p-3.5"
                 >
                   <div className="flex items-center gap-2">
                     <span className="text-[15px] font-semibold">{h.symbol}/USDT 现货</span>
@@ -838,7 +1298,7 @@ function BottomTabs({
               return (
                 <div
                   key={o.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3"
                 >
                   <div className="num text-sm">
                     <span className="font-medium">{o.symbol}/USDT</span>{" "}
@@ -854,7 +1314,7 @@ function BottomTabs({
                     type="button"
                     disabled={cancellingId === o.id}
                     onClick={() => onCancelOrder(o.id)}
-                    className="min-h-[36px] rounded-md border border-[var(--border)] px-3 text-sm hover:border-[#ea3943] hover:text-[#ea3943] disabled:opacity-50"
+                    className="min-h-[36px] rounded-full border border-[var(--border)] px-4 text-sm transition-all hover:border-[#ff4d7e] hover:text-[#ff4d7e] active:scale-[0.96] disabled:opacity-50"
                   >
                     {cancellingId === o.id ? "撤销中…" : "撤销"}
                   </button>
@@ -870,14 +1330,14 @@ function BottomTabs({
               <p className="py-6 text-center text-sm text-[var(--dim)]">暂无订单记录</p>
             )}
             {state.orders.map((o) => {
-              const st = ORDER_STATUS[o.status] ?? { label: o.status, color: "#8b98a5" };
+              const st = ORDER_STATUS[o.status] ?? { label: o.status, color: "#8a8a93" };
               const tk = tickerOf(o.symbol);
               const dec = tk?.priceDec ?? 2;
               const shownPrice = o.fillPrice ?? o.limitPrice;
               return (
                 <div
                   key={o.id}
-                  className="rounded-md border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5"
+                  className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="num text-sm">
@@ -888,7 +1348,7 @@ function BottomTabs({
                         {o.note ? ` · ${o.note}` : ""}
                       </span>
                     </div>
-                    <span className="rounded px-1.5 py-0.5 text-xs font-medium" style={{ color: st.color, border: `1px solid ${st.color}` }}>
+                    <span className="rounded-full px-2 py-0.5 text-xs font-medium" style={{ color: st.color, border: `1px solid ${st.color}` }}>
                       {st.label}
                     </span>
                   </div>
@@ -914,11 +1374,11 @@ function BottomTabs({
             {state.bills.map((b) => (
               <div
                 key={b.id}
-                className="rounded-md border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5"
+                className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3"
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <span className="text-sm">
-                    <span className="mr-2 rounded bg-[#0a0e13] px-1.5 py-0.5 text-xs text-[var(--dim)]">
+                    <span className="mr-2 rounded-full bg-[#000000] px-2 py-0.5 text-xs text-[var(--dim)]">
                       {BILL_KIND[b.kind] ?? b.kind}
                     </span>
                     {b.description}
@@ -947,7 +1407,7 @@ function BottomTabs({
             {state.history.map((h, i) => (
               <div
                 key={h.id}
-                className="num flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--surface2)] px-3 py-2.5 text-sm"
+                className="num flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3 text-sm"
               >
                 <span>
                   第 {state.history.length - i} 轮
@@ -978,12 +1438,29 @@ export function App() {
   const [interval, setIntervalKey] = useState<IntervalKey>("15m");
   const [closeTarget, setCloseTarget] = useState<Position | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
+  const [chartFull, setChartFull] = useState(false);
+  const [chartRotated, setChartRotated] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Fullscreen chart layer: lock page scroll and let Esc close it.
+  useEffect(() => {
+    if (!chartFull) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setChartFull(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [chartFull]);
 
   const stateQ = useQuery({
     queryKey: ["state"],
@@ -1044,7 +1521,48 @@ export function App() {
     return { exec, fee, net };
   }, [closeTarget]);
 
+  const costLines = useMemo<CostLine[]>(() => {
+    if (!state) return [];
+    const lines: CostLine[] = [];
+    for (const p of state.positions.filter((p) => p.symbol === symbol)) {
+      lines.push({
+        price: p.entryPrice,
+        label: `合约${p.side === "long" ? "多" : "空"} ${p.leverage}× 开仓价`,
+        color: p.side === "long" ? UP : DOWN,
+      });
+    }
+    const h = state.holdings.find((x) => x.symbol === symbol);
+    if (h) lines.push({ price: h.avgCost, label: "现货成本", color: "#e8e8ec" });
+    return lines;
+  }, [state, symbol]);
+
+  const tradeMarkers = useMemo<TradeMarker[]>(() => {
+    if (!state) return [];
+    return state.orders
+      .filter(
+        (o) =>
+          o.symbol === symbol &&
+          o.fillPrice != null &&
+          (o.status === "filled" || o.status === "liquidated"),
+      )
+      .map((o) => {
+        const t = o.filledMs ?? o.createdMs;
+        const dec =
+          state.tickers.find((x) => x.symbol === o.symbol)?.priceDec ?? 2;
+        return {
+          t,
+          buy: o.side === "buy" || o.side === "long",
+          text: `${o.market === "spot" ? "现货" : "合约"}${sideLabel(o)}${
+            o.leverage ? ` ${o.leverage}×` : ""
+          }${o.note ? `（${o.note}）` : ""} @ ${fmtPrice(o.fillPrice ?? 0, dec)} · ${fmtDateTime(t)}`,
+        };
+      });
+  }, [state, symbol]);
+
   const acc = state?.account;
+  const eqParts = acc ? fmtMoney(acc.totalEquity).split(".") : null;
+  const eqInt = eqParts?.[0] ?? "";
+  const eqDec = eqParts?.[1] ?? "00";
   const sourceLabel =
     state?.source === "binance"
       ? "币安"
@@ -1054,98 +1572,86 @@ export function App() {
           ? "OKX"
           : "—";
 
+  // 24h change amount derived from the rolling-24h change percentage.
+  const chgAmt =
+    ticker && ticker.changePct > -100
+      ? ticker.price - ticker.price / (1 + ticker.changePct / 100)
+      : 0;
+
+  const intervalGroup = (
+    <div className="flex gap-1 rounded-full bg-[#000000] p-1" role="group" aria-label="K线周期">
+      {INTERVALS.map((iv) => (
+        <button
+          key={iv.key}
+          type="button"
+          aria-pressed={interval === iv.key}
+          onClick={() => setIntervalKey(iv.key)}
+          className="min-h-[30px] rounded-full px-3 text-xs font-medium transition-all active:scale-[0.95]"
+          style={{
+            background: interval === iv.key ? ACCENT : "transparent",
+            color: interval === iv.key ? "#000000" : "var(--dim)",
+          }}
+        >
+          {iv.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  const chartBody = klinesQ.data ? (
+    <KlineChart
+      candles={klinesQ.data.candles}
+      priceDec={ticker?.priceDec ?? 2}
+      costLines={costLines}
+      markers={tradeMarkers}
+      intervalMs={INTERVAL_MS[interval]}
+      chartKey={`${symbol}-${interval}`}
+    />
+  ) : (
+    <div className="flex h-[240px] items-center justify-center text-sm text-[var(--dim)]">
+      {klinesQ.error ? "K 线加载失败，稍后自动重试" : "K 线加载中…"}
+    </div>
+  );
+
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      {/* account overview bar */}
-      <header className="sticky top-0 z-40 border-b border-[var(--border)] bg-[rgba(7,9,12,0.94)] pt-safe backdrop-blur">
-        <div className="mx-auto max-w-[1440px] px-3 py-2.5">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            <span
-              className="rounded px-2 py-1 text-xs font-bold tracking-wide"
-              style={{ background: "rgba(56,189,248,0.14)", color: ACCENT, border: `1px solid ${ACCENT}` }}
+    <div className="min-h-screen overflow-x-clip bg-[var(--bg)] text-[var(--text)]">
+      {/* slim top bar: badge + quiet circular / capsule actions */}
+      <header className="sticky top-0 z-40 border-b border-[var(--border)] bg-[rgba(0,0,0,0.92)] pt-safe backdrop-blur">
+        <div className="mx-auto flex max-w-[1440px] items-center gap-3 px-4 py-2.5">
+          <span
+            className="rounded-full px-3 py-1 text-xs font-bold tracking-wide"
+            style={{ background: "rgba(184,241,53,0.12)", color: ACCENT, border: `1px solid ${ACCENT}` }}
+          >
+            模拟盘 · 虚拟资金
+          </span>
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              aria-label="刷新行情"
+              title="刷新行情"
+              onClick={() => {
+                void stateQ.refetch();
+                void klinesQ.refetch();
+                void queryClient.invalidateQueries({ queryKey: ["depth"] });
+              }}
+              className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full border border-[var(--border)] text-[var(--dim)] transition-all hover:border-[#b8f135] hover:text-[#b8f135] active:scale-[0.93]"
             >
-              模拟盘 · 虚拟资金
-            </span>
-            <div className="num flex flex-wrap items-baseline gap-x-5 gap-y-1 text-sm">
-              <span>
-                <span className="mr-1.5 text-xs text-[var(--dim)]">总资产</span>
-                <span className="text-lg font-semibold">
-                  {acc ? fmtMoney(acc.totalEquity) : "—"}
-                </span>
-                <span className="ml-1 text-xs text-[var(--dim)]">USDT</span>
+              <span className={stateQ.isFetching ? "animate-spin" : undefined}>
+                <RefreshIcon />
               </span>
-              <span className="hidden sm:inline">
-                <span className="mr-1.5 text-xs text-[var(--dim)]">可用余额</span>
-                {acc ? fmtMoney(acc.cash) : "—"}
-              </span>
-              <span className="hidden md:inline">
-                <span className="mr-1.5 text-xs text-[var(--dim)]">现货市值</span>
-                {acc ? fmtMoney(acc.spotValue) : "—"}
-              </span>
-              <span className="hidden md:inline">
-                <span className="mr-1.5 text-xs text-[var(--dim)]">保证金占用</span>
-                {acc ? fmtMoney(acc.marginUsed) : "—"}
-              </span>
-              {acc && acc.frozen > 0 && (
-                <span className="hidden md:inline">
-                  <span className="mr-1.5 text-xs text-[var(--dim)]">挂单冻结</span>
-                  {fmtMoney(acc.frozen)}
-                </span>
-              )}
-              <span>
-                <span className="mr-1.5 text-xs text-[var(--dim)]">总盈亏</span>
-                <span style={{ color: acc ? pnlColor(acc.totalPnl) : undefined }}>
-                  {acc ? `${fmtSigned(acc.totalPnl)} (${fmtPct(acc.totalPnlPct)})` : "—"}
-                </span>
-              </span>
-            </div>
-            <div className="ml-auto flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  void stateQ.refetch();
-                  void klinesQ.refetch();
-                }}
-                className="min-h-[36px] rounded-md border border-[var(--border)] px-3 text-sm hover:border-[#38bdf8]"
-              >
-                {stateQ.isFetching ? "刷新中…" : "刷新行情"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setResetOpen(true)}
-                className="min-h-[36px] rounded-md border border-[var(--border)] px-3 text-sm text-[var(--dim)] hover:border-[#ea3943] hover:text-[#ea3943]"
-              >
-                重置账户
-              </button>
-            </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setResetOpen(true)}
+              className="min-h-[38px] rounded-full border border-[var(--border)] px-4 text-[13px] text-[var(--dim)] transition-all hover:border-[#ff4d7e] hover:text-[#ff4d7e] active:scale-[0.96]"
+            >
+              重置账户
+            </button>
           </div>
-          <div className="num mt-1.5 flex flex-wrap items-center gap-x-4 text-[11px] text-[var(--dim)]">
-            <span>
-              行情来源 {sourceLabel} · 更新于{" "}
-              {state ? fmtTime(state.updatedMs) : "—"}
-              {!state?.marketOk && state ? " · 行情源暂时不可用，显示上次账户状态" : ""}
-            </span>
-            <span>
-              下次资金费结算倒计时{" "}
-              <span style={{ color: ACCENT }}>
-                {state ? fmtCountdown(state.nextFundingMs - nowMs) : "—"}
-              </span>
-              （UTC 00:00 / 08:00 / 16:00）
-            </span>
-            <span className="sm:hidden">
-              可用 {acc ? fmtMoney(acc.cash) : "—"} · 现货 {acc ? fmtMoney(acc.spotValue) : "—"} · 保证金 {acc ? fmtMoney(acc.marginUsed) : "—"}
-              {acc && acc.frozen > 0 ? ` · 冻结 ${fmtMoney(acc.frozen)}` : ""}
-            </span>
-          </div>
-          {state && (
-            <div className="mt-1 hidden lg:block">
-              <EquityChart curve={state.equityCurve} />
-            </div>
-          )}
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1440px] px-3 pb-8 pt-3">
+      <main className="mx-auto max-w-[1440px] px-4 pb-10 pt-4">
         {stateQ.isPending && (
           <p className="py-16 text-center text-sm text-[var(--dim)]">
             正在接入行情与账户数据…
@@ -1153,11 +1659,11 @@ export function App() {
         )}
         {stateQ.error && !state && (
           <div className="py-16 text-center">
-            <p className="text-sm text-[#ea3943]">加载失败，请重试</p>
+            <p className="text-sm text-[#ff4d7e]">加载失败，请重试</p>
             <button
               type="button"
               onClick={() => void stateQ.refetch()}
-              className="mt-3 min-h-[40px] rounded-md border border-[var(--border)] px-4 text-sm"
+              className="mt-3 min-h-[42px] rounded-full border border-[var(--border)] px-5 text-sm transition-all hover:border-[#b8f135] hover:text-[#b8f135] active:scale-[0.96]"
             >
               重新加载
             </button>
@@ -1166,115 +1672,204 @@ export function App() {
 
         {state && (
           <>
-            <div className="grid gap-3 lg:grid-cols-[230px_minmax(0,1fr)_320px]">
-              {/* symbol list: horizontal strip on phone, column on desktop */}
-              <nav
-                aria-label="币种列表"
-                className="order-1 flex gap-1.5 overflow-x-auto pb-1 lg:order-none lg:flex-col lg:overflow-visible lg:pb-0"
-              >
-                {state.tickers.map((t) => {
-                  const active = t.symbol === symbol;
-                  return (
-                    <button
-                      key={t.symbol}
-                      type="button"
-                      onClick={() => setSymbol(t.symbol)}
-                      aria-pressed={active}
-                      className="num min-h-[52px] shrink-0 rounded-[var(--radius)] border px-3 py-2 text-left lg:w-full"
-                      style={{
-                        borderColor: active ? ACCENT : "var(--border)",
-                        background: active ? "rgba(56,189,248,0.08)" : "var(--surface)",
-                      }}
-                    >
-                      <span className="flex items-baseline justify-between gap-3">
-                        <span className="text-sm font-semibold">
-                          {t.symbol}
-                          <span className="ml-1 text-[11px] font-normal text-[var(--dim)]">/USDT</span>
-                        </span>
-                        <span style={{ color: pnlColor(t.changePct) }} className="text-xs">
-                          {fmtPct(t.changePct)}
-                        </span>
-                      </span>
-                      <span className="mt-0.5 block text-[15px]">
-                        {fmtPrice(t.price, t.priceDec)}
-                      </span>
-                    </button>
-                  );
-                })}
-                {state.tickers.length === 0 && (
-                  <p className="px-2 py-4 text-sm text-[var(--dim)]">行情源暂时不可用</p>
+            {/* asset overview card: total equity is the visual center,
+                PnL secondary, sub-balances and the equity curve below */}
+            <section
+              aria-label="资产总览"
+              className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-5"
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <span className="text-[13px] text-[var(--dim)]">总资产</span>
+                <span className="num text-[11px] text-[var(--dim)]">
+                  行情来源 {sourceLabel} · 更新于 {fmtTime(state.updatedMs)}
+                  {!state.marketOk ? " · 行情源暂时不可用，显示上次账户状态" : ""}
+                </span>
+              </div>
+              <div className="num mt-2 flex flex-wrap items-baseline gap-x-2">
+                <span className="text-[42px] font-bold leading-none tracking-tight">
+                  {acc ? eqInt : "—"}
+                </span>
+                {acc && (
+                  <span className="text-xl font-medium text-[var(--dim)]">.{eqDec}</span>
                 )}
-              </nav>
+                <span className="text-sm text-[var(--dim)]">USDT</span>
+              </div>
+              <div className="num mt-2.5 text-sm">
+                <span className="mr-1.5 text-xs text-[var(--dim)]">总盈亏</span>
+                <span
+                  className="font-semibold"
+                  style={{ color: acc ? pnlColor(acc.totalPnl) : undefined }}
+                >
+                  {acc ? `${fmtSigned(acc.totalPnl)} (${fmtPct(acc.totalPnlPct)})` : "—"}
+                </span>
+              </div>
+              <div className="num mt-4 grid grid-cols-2 gap-x-4 gap-y-3 border-t border-[var(--border)] pt-4 sm:grid-cols-4">
+                {[
+                  { label: "可用余额", value: acc?.cash },
+                  { label: "现货市值", value: acc?.spotValue },
+                  { label: "保证金占用", value: acc?.marginUsed },
+                  { label: "挂单冻结", value: acc?.frozen },
+                ].map((s) => (
+                  <div key={s.label}>
+                    <div className="text-[11px] text-[var(--dim)]">{s.label}</div>
+                    <div className="mt-0.5 text-[15px] font-medium">
+                      {s.value != null ? fmtMoney(s.value) : "—"}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2">
+                <EquityChart curve={state.equityCurve} />
+              </div>
+            </section>
 
-              {/* chart */}
-              <section className="order-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 lg:order-none">
-                <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[minmax(0,1fr)_250px_320px] xl:grid-cols-[minmax(0,1fr)_290px_340px]">
+
+              {/* chart: one big rounded container — symbol strip, price,
+                  stats and the K-line layered inside */}
+              <section className="min-w-0 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4">
+                <nav
+                  aria-label="币种列表"
+                  className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-3"
+                >
+                  {state.tickers.map((t) => {
+                    const active = t.symbol === symbol;
+                    return (
+                      <button
+                        key={t.symbol}
+                        type="button"
+                        onClick={() => setSymbol(t.symbol)}
+                        aria-pressed={active}
+                        className="num min-h-[54px] shrink-0 rounded-[var(--radius)] border px-3.5 py-2 text-left transition-all active:scale-[0.96]"
+                        style={{
+                          borderColor: active ? ACCENT : "transparent",
+                          background: active ? "rgba(184,241,53,0.10)" : "var(--surface2)",
+                        }}
+                      >
+                        <span className="flex items-baseline justify-between gap-3">
+                          <span
+                            className="text-[13px] font-semibold"
+                            style={{ color: active ? ACCENT : "var(--text)" }}
+                          >
+                            {t.symbol}
+                            <span className="ml-0.5 text-[10px] font-normal text-[var(--dim)]">/USDT</span>
+                          </span>
+                          <span style={{ color: pnlColor(t.changePct) }} className="text-[11px]">
+                            {fmtPct(t.changePct)}
+                          </span>
+                        </span>
+                        <span
+                          className="mt-0.5 block text-[13px]"
+                          style={{ color: active ? "var(--text)" : "var(--dim)" }}
+                        >
+                          {fmtPrice(t.price, t.priceDec)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {state.tickers.length === 0 && (
+                    <p className="px-2 py-4 text-sm text-[var(--dim)]">行情源暂时不可用</p>
+                  )}
+                </nav>
+                <div className="flex flex-wrap items-start justify-between gap-2 border-t border-[var(--border)] pt-3">
                   <div>
-                    <div className="num flex flex-wrap items-baseline gap-x-3">
-                      <span className="text-xl font-bold">
-                        {symbol}/USDT
-                      </span>
+                    <div className="text-sm font-semibold text-[var(--dim)]">
+                      {symbol}
+                      <span className="font-normal">/USDT</span>
+                    </div>
+                    <div className="num mt-1 flex flex-wrap items-baseline gap-x-2.5">
                       <span
-                        className="text-2xl font-semibold"
-                        style={{ color: ticker ? pnlColor(ticker.changePct) : undefined }}
+                        className="text-[34px] font-bold leading-none tracking-tight"
+                        style={{ color: UP }}
                       >
                         {ticker ? fmtPrice(ticker.price, ticker.priceDec) : "—"}
                       </span>
-                      <span style={{ color: ticker ? pnlColor(ticker.changePct) : undefined }}>
-                        {ticker ? fmtPct(ticker.changePct) : ""}
-                      </span>
-                    </div>
-                    <div className="num mt-1 text-[11px] text-[var(--dim)]">
                       {ticker && (
-                        <>
-                          24h 高 {fmtPrice(ticker.high, ticker.priceDec)} · 低{" "}
-                          {fmtPrice(ticker.low, ticker.priceDec)} · 24h 成交额{" "}
-                          {(ticker.volumeQuote / 1_000_000).toFixed(1)}M USDT · 资金费率{" "}
-                          <span style={{ color: pnlColor(-ticker.fundingRate) }}>
-                            {(ticker.fundingRate * 100).toFixed(4)}%
-                          </span>
-                        </>
+                        <span
+                          className="rounded-full px-2 py-0.5 text-xs font-semibold"
+                          style={{
+                            color: pnlColor(ticker.changePct),
+                            background:
+                              ticker.changePct >= 0
+                                ? "rgba(184,241,53,0.12)"
+                                : "rgba(255,77,126,0.12)",
+                          }}
+                        >
+                          {fmtPct(ticker.changePct)}
+                        </span>
                       )}
                     </div>
                   </div>
-                  <div className="flex gap-1" role="group" aria-label="K线周期">
-                    {INTERVALS.map((iv) => (
-                      <button
-                        key={iv.key}
-                        type="button"
-                        aria-pressed={interval === iv.key}
-                        onClick={() => setIntervalKey(iv.key)}
-                        className="min-h-[34px] rounded-md border px-2.5 text-xs"
-                        style={{
-                          borderColor: interval === iv.key ? ACCENT : "var(--border)",
-                          color: interval === iv.key ? ACCENT : "var(--dim)",
-                        }}
-                      >
-                        {iv.label}
-                      </button>
-                    ))}
+                  <div className="flex items-start gap-1.5">
+                    {intervalGroup}
+                    <button
+                      type="button"
+                      onClick={() => setChartFull(true)}
+                      aria-label="全屏查看 K 线"
+                      title="全屏查看 K 线"
+                      className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full border border-[var(--border)] text-[var(--dim)] transition-all hover:border-[#b8f135] hover:text-[#b8f135] active:scale-[0.93]"
+                    >
+                      <ExpandIcon />
+                    </button>
                   </div>
                 </div>
-                <div className="mt-2">
-                  {klinesQ.data ? (
-                    <KlineChart
-                      candles={klinesQ.data.candles}
-                      priceDec={ticker?.priceDec ?? 2}
-                    />
-                  ) : (
-                    <div className="flex h-[240px] items-center justify-center text-sm text-[var(--dim)]">
-                      {klinesQ.error ? "K 线加载失败，稍后自动重试" : "K 线加载中…"}
+                {ticker && (
+                  <>
+                    <div className="num mt-3 grid grid-cols-2 gap-x-3 gap-y-3 border-t border-[var(--border)] pt-3 min-[480px]:grid-cols-4">
+                      <div>
+                        <div className="text-[10px] text-[var(--dim)]">24h 最高</div>
+                        <div className="mt-0.5 text-[13px] font-medium">
+                          {fmtPrice(ticker.high, ticker.priceDec)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-[var(--dim)]">24h 最低</div>
+                        <div className="mt-0.5 text-[13px] font-medium">
+                          {fmtPrice(ticker.low, ticker.priceDec)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-[var(--dim)]">24h 涨跌</div>
+                        <div
+                          className="mt-0.5 text-[13px] font-medium"
+                          style={{ color: pnlColor(chgAmt) }}
+                        >
+                          {fmtSigned(chgAmt)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-[var(--dim)]">24h 成交额</div>
+                        <div className="mt-0.5 text-[13px] font-medium">
+                          {(ticker.volumeQuote / 1_000_000).toFixed(1)}M
+                        </div>
+                      </div>
                     </div>
-                  )}
-                </div>
-                <div className="mt-2 lg:hidden">
-                  <p className="mb-1 text-[11px] text-[var(--dim)]">净值变化曲线</p>
-                  <EquityChart curve={state.equityCurve} />
-                </div>
+                    <div className="num mt-2 flex flex-wrap items-baseline gap-x-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                      <span>
+                        资金费率{" "}
+                        <span style={{ color: pnlColor(-ticker.fundingRate) }}>
+                          {(ticker.fundingRate * 100).toFixed(4)}%
+                        </span>
+                      </span>
+                      <span aria-hidden>·</span>
+                      <span>
+                        下次结算倒计时{" "}
+                        <span style={{ color: ACCENT }}>
+                          {fmtCountdown(state.nextFundingMs - nowMs)}
+                        </span>
+                      </span>
+                      <span>（UTC 00:00 / 08:00 / 16:00）</span>
+                    </div>
+                  </>
+                )}
+                <div className="mt-2 min-w-0">{chartBody}</div>
               </section>
 
+              {/* order book */}
+              <DepthBook symbol={symbol} ticker={ticker} />
+
               {/* order panel */}
-              <div className="order-3 lg:order-none">
+              <div className="min-w-0">
                 <OrderPanel
                   state={state}
                   symbol={symbol}
@@ -1292,11 +1887,12 @@ export function App() {
             />
 
             {/* rules */}
-            <section className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-[13px] leading-relaxed text-[var(--dim)]">
+            <section className="mt-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-5 text-[13px] leading-relaxed text-[var(--dim)]">
               <h2 className="mb-2 text-sm font-semibold text-[var(--text)]">交易规则说明</h2>
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>本空间为<strong className="text-[var(--text)]">模拟盘</strong>：本金 100,000 USDT 为虚拟资金，不连接任何真实交易所账户，盈亏不涉及真实资产。</li>
                 <li>行情来自交易所公开接口（币安优先，Bybit / OKX 备用），打开页面拉取一次、每 60 秒自动刷新，也可手动刷新；页面顶部显示行情更新时间。</li>
+                <li><strong className="text-[var(--text)]">盘口与图表标记</strong>：盘口为交易所公开深度数据（显示买卖各 7 档，随行情一同刷新，点标题栏可收起）；K 线右上角按钮可进入大图模式（支持横屏与强制横置）；K 线上的虚线是你的持仓成本线（合约开仓价 / 现货平均成本），B / S 圆点是历史成交标记（绿色 B 为买入 / 开多，红色 S 为卖出 / 开空），点击标记可看成交价与时间，落在当前周期可见范围之外的成交不显示标记。</li>
                 <li><strong className="text-[var(--text)]">滑点</strong>：市价单按最新价加 0.05% 滑点成交（买入/开多 ×1.0005，卖出/开空 ×0.9995）；限价单按限价成交、无滑点。</li>
                 <li><strong className="text-[var(--text)]">手续费</strong>：现货 0.1%（买卖各收一次），合约 0.05%（开仓、平仓各收一次），下单前在按钮上方显示预计手续费。</li>
                 <li><strong className="text-[var(--text)]">限价挂单</strong>：用 1 分钟 K 线判定触价——买单看该分钟最低价 ≤ 限价，卖单看最高价 ≥ 限价；挂单会冻结相应金额、保证金或持仓，撤销即退回。最小下单额 10 USDT。</li>
@@ -1309,10 +1905,110 @@ export function App() {
         )}
       </main>
 
+      {/* fullscreen chart layer (fixed overlay, no native Fullscreen API) */}
+      {chartFull && (
+        <div
+          className="fixed inset-0 z-[60] bg-[var(--bg)]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="K 线大图"
+        >
+          <div
+            className="flex flex-col p-3 pt-safe"
+            style={
+              chartRotated
+                ? {
+                    position: "absolute",
+                    left: "50%",
+                    top: "50%",
+                    width: "100dvh",
+                    height: "100dvw",
+                    transform: "translate(-50%, -50%) rotate(90deg)",
+                  }
+                : { width: "100%", height: "100%" }
+            }
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="num flex flex-wrap items-baseline gap-x-3">
+                  <span className="text-lg font-bold">{symbol}/USDT</span>
+                  <span
+                    className="text-[28px] font-bold leading-none tracking-tight"
+                    style={{ color: UP }}
+                  >
+                    {ticker ? fmtPrice(ticker.price, ticker.priceDec) : "—"}
+                  </span>
+                  <span style={{ color: ticker ? pnlColor(ticker.changePct) : undefined }}>
+                    {ticker ? fmtPct(ticker.changePct) : ""}
+                  </span>
+                </div>
+                <div className="num mt-1 text-[11px] text-[var(--dim)]">
+                  {ticker && (
+                    <>
+                      24h 高 {fmtPrice(ticker.high, ticker.priceDec)} · 低{" "}
+                      {fmtPrice(ticker.low, ticker.priceDec)} · 资金费率{" "}
+                      <span style={{ color: pnlColor(-ticker.fundingRate) }}>
+                        {(ticker.fundingRate * 100).toFixed(4)}%
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-start gap-1.5">
+                {intervalGroup}
+                <button
+                  type="button"
+                  onClick={() => setChartRotated((r) => !r)}
+                  aria-pressed={chartRotated}
+                  aria-label={chartRotated ? "恢复竖向显示" : "旋转图表，横置显示"}
+                  title={chartRotated ? "恢复竖向" : "横置显示"}
+                  className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full border px-1 transition-all active:scale-[0.93]"
+                  style={{
+                    borderColor: chartRotated ? ACCENT : "var(--border)",
+                    color: chartRotated ? ACCENT : "var(--dim)",
+                  }}
+                >
+                  <RotateIcon />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChartFull(false);
+                    setChartRotated(false);
+                  }}
+                  aria-label="关闭大图，返回普通模式"
+                  title="关闭大图"
+                  className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full border border-[var(--border)] text-[var(--text)] transition-all hover:border-[#ff4d7e] hover:text-[#ff4d7e] active:scale-[0.93]"
+                >
+                  <CloseIcon />
+                </button>
+              </div>
+            </div>
+            <div className="mt-2 min-h-0 flex-1">
+              {klinesQ.data ? (
+                <KlineChart
+                  fill
+                  candles={klinesQ.data.candles}
+                  priceDec={ticker?.priceDec ?? 2}
+                  costLines={costLines}
+                  markers={tradeMarkers}
+                  intervalMs={INTERVAL_MS[interval]}
+                  chartKey={`${symbol}-${interval}`}
+                />
+              ) : (
+                <div className="flex h-full items-center justify-center text-sm text-[var(--dim)]">
+                  {klinesQ.error ? "K 线加载失败，稍后自动重试" : "K 线加载中…"}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* close-position confirm */}
       {closeTarget && closeEstimate && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-3 sm:items-center" role="dialog" aria-modal="true" aria-label="确认平仓">
-          <div className="w-full max-w-sm rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="sheet-up w-full max-w-sm rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-5">
             <h3 className="text-base font-semibold">
               确认平仓 {closeTarget.symbol}/USDT {closeTarget.side === "long" ? "多" : "空"} {closeTarget.leverage}×
             </h3>
@@ -1321,11 +2017,11 @@ export function App() {
               <div className="flex justify-between"><span>预计平仓手续费</span><span className="text-[var(--text)]">{fmtMoney(closeEstimate.fee)} USDT</span></div>
               <div className="flex justify-between"><span>预计本次盈亏（未扣开仓费与已结资金费）</span><span style={{ color: pnlColor(closeEstimate.net) }}>{fmtSigned(closeEstimate.net)} USDT</span></div>
             </div>
-            <div className="mt-4 flex gap-2">
+            <div className="mt-5 flex gap-2">
               <button
                 type="button"
                 onClick={() => setCloseTarget(null)}
-                className="min-h-[42px] flex-1 rounded-md border border-[var(--border)] text-sm"
+                className="min-h-[44px] flex-1 rounded-full border border-[var(--border)] text-sm transition-all active:scale-[0.97]"
               >
                 再想想
               </button>
@@ -1333,7 +2029,7 @@ export function App() {
                 type="button"
                 disabled={closeMut.isPending}
                 onClick={() => closeMut.mutate(closeTarget.id)}
-                className="min-h-[42px] flex-1 rounded-md text-sm font-semibold text-white disabled:opacity-50"
+                className="min-h-[44px] flex-1 rounded-full text-sm font-semibold text-white transition-all active:scale-[0.97] disabled:opacity-40"
                 style={{ background: DOWN }}
               >
                 {closeMut.isPending ? "平仓中…" : "确认平仓"}
@@ -1346,18 +2042,18 @@ export function App() {
       {/* reset confirm */}
       {resetOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-3 sm:items-center" role="dialog" aria-modal="true" aria-label="确认重置账户">
-          <div className="w-full max-w-sm rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="sheet-up w-full max-w-sm rounded-[22px] border border-[var(--border)] bg-[var(--surface)] p-5">
             <h3 className="text-base font-semibold">重置模拟账户？</h3>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
               当前持仓、挂单、订单和账单将被清空，本金恢复 100,000 USDT。
               本轮成绩（最终净值 {acc ? fmtMoney(acc.totalEquity) : "—"}、总盈亏{" "}
               {acc ? fmtSigned(acc.totalPnl) : "—"}）会先存入「历史战绩」供复盘。
             </p>
-            <div className="mt-4 flex gap-2">
+            <div className="mt-5 flex gap-2">
               <button
                 type="button"
                 onClick={() => setResetOpen(false)}
-                className="min-h-[42px] flex-1 rounded-md border border-[var(--border)] text-sm"
+                className="min-h-[44px] flex-1 rounded-full border border-[var(--border)] text-sm transition-all active:scale-[0.97]"
               >
                 取消
               </button>
@@ -1365,7 +2061,7 @@ export function App() {
                 type="button"
                 disabled={resetMut.isPending}
                 onClick={() => resetMut.mutate()}
-                className="min-h-[42px] flex-1 rounded-md text-sm font-semibold text-white disabled:opacity-50"
+                className="min-h-[44px] flex-1 rounded-full text-sm font-semibold text-white transition-all active:scale-[0.97] disabled:opacity-40"
                 style={{ background: DOWN }}
               >
                 {resetMut.isPending ? "重置中…" : "确认重置"}

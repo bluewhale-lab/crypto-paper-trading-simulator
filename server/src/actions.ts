@@ -89,7 +89,7 @@ type Ticker = {
   low: number;
   volumeQuote: number;
 };
-type Candle = { t: number; o: number; h: number; l: number; c: number };
+type Candle = { t: number; o: number; h: number; l: number; c: number; v: number };
 type Source = "binance" | "bybit" | "okx";
 type Market = {
   source: Source;
@@ -284,6 +284,7 @@ async function getCandles(
         h: num(k[2]),
         l: num(k[3]),
         c: num(k[4]),
+        v: num(k[5]),
       }));
       return { candles, source: "binance" };
     } catch {
@@ -298,7 +299,7 @@ async function getCandles(
     if (list.length > 0) {
       const candles = list
         .map((k) => ({
-          t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]),
+          t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]), v: num(k[5]),
         }))
         .sort((a, b) => a.t - b.t);
       return { candles, source: "bybit" };
@@ -314,11 +315,69 @@ async function getCandles(
     if (list.length > 0) {
       const candles = list
         .map((k) => ({
-          t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]),
+          t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]), v: num(k[5]),
         }))
         .sort((a, b) => a.t - b.t);
       return { candles, source: "okx" };
     }
+  } catch {
+    // no source reachable
+  }
+  return null;
+}
+
+// ------------------------------------------------------------- order book
+
+type DepthLevel = { price: number; qty: number };
+
+function parseLevels(rows: unknown): DepthLevel[] {
+  if (!Array.isArray(rows)) return [];
+  const out: DepthLevel[] = [];
+  for (const r of rows as unknown[][]) {
+    const price = num(r[0]);
+    const qty = num(r[1]);
+    if (price > 0 && qty >= 0) out.push({ price, qty });
+  }
+  return out.slice(0, 10);
+}
+
+/** Order-book depth, same host order as the ticker chain. */
+async function fetchDepth(
+  symbol: Sym,
+): Promise<{ bids: DepthLevel[]; asks: DepthLevel[]; source: Source } | null> {
+  for (const host of ["https://api.binance.com", "https://data-api.binance.vision"]) {
+    try {
+      const raw = (await fetchJson(
+        `${host}/api/v3/depth?symbol=${symbol}USDT&limit=10`,
+      )) as { bids?: unknown; asks?: unknown };
+      const bids = parseLevels(raw.bids);
+      const asks = parseLevels(raw.asks);
+      if (bids.length > 0 && asks.length > 0)
+        return { bids, asks, source: "binance" };
+    } catch {
+      // next host / source
+    }
+  }
+  try {
+    const raw = (await fetchJson(
+      `https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${symbol}USDT&limit=10`,
+    )) as { result?: { b?: unknown; a?: unknown } };
+    const bids = parseLevels(raw.result?.b);
+    const asks = parseLevels(raw.result?.a);
+    if (bids.length > 0 && asks.length > 0)
+      return { bids, asks, source: "bybit" };
+  } catch {
+    // fall through to OKX
+  }
+  try {
+    const raw = (await fetchJson(
+      `https://www.okx.com/api/v5/market/books?instId=${symbol}-USDT&sz=10`,
+    )) as { data?: { bids?: unknown; asks?: unknown }[] };
+    const book = (raw.data ?? [])[0];
+    const bids = parseLevels(book?.bids);
+    const asks = parseLevels(book?.asks);
+    if (bids.length > 0 && asks.length > 0)
+      return { bids, asks, source: "okx" };
   } catch {
     // no source reachable
   }
@@ -1073,13 +1132,30 @@ export const Actions = {
       candles: z.array(
         z.object({
           t: z.number(), o: z.number(), h: z.number(),
-          l: z.number(), c: z.number(),
+          l: z.number(), c: z.number(), v: z.number(),
         }),
       ),
     }),
     async handler(_ctx, args) {
       const got = await getCandles(args.symbol, args.interval, 120);
       if (!got) throw new Error("K 线数据暂时不可用，请稍后重试");
+      return got;
+    },
+  }),
+
+  getDepth: defineAction({
+    description: "获取某个 USDT 交易对的盘口深度：卖盘与买盘各 10 档（价格 + 数量）。",
+    request: z.object({
+      symbol: z.enum(SYMBOLS),
+    }),
+    response: z.object({
+      source: z.string(),
+      bids: z.array(z.object({ price: z.number(), qty: z.number() })),
+      asks: z.array(z.object({ price: z.number(), qty: z.number() })),
+    }),
+    async handler(_ctx, args) {
+      const got = await fetchDepth(args.symbol);
+      if (!got) throw new Error("盘口数据暂时不可用，请稍后重试");
       return got;
     },
   }),

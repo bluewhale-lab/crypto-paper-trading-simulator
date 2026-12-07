@@ -20,20 +20,24 @@
   --text-4xl--line-height: 40px;
 }
 
-/* Dark trading-terminal theme, fixed dark in both system modes by design. */
+/* Pure-black terminal theme in the style of the reference design:
+   fluorescent lime is the single accent (primary actions, up moves,
+   selected states, equity curve); rose red is down / sell / danger.
+   Fixed dark in both system modes by design. */
 :root {
   color-scheme: dark;
-  --bg: #07090c;
-  --surface: #0d1117;
-  --surface2: #11161d;
-  --text: #e6edf3;
-  --dim: #8b98a5;
-  --border: #1c2530;
-  --accent: #38bdf8;
-  --up: #16c784;
-  --down: #ea3943;
-  --warn: #f0b90b;
-  --radius: 10px;
+  --bg: #000000;
+  --surface: #121214;
+  --surface2: #1c1c1f;
+  --text: #ffffff;
+  --dim: #8a8a93;
+  --border: #232327;
+  --accent: #b8f135;
+  --up: #b8f135;
+  --down: #ff4d7e;
+  --warn: #ff4d7e;
+  --radius: 18px;
+  --radius-lg: 24px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface2);
   --space-muted: var(--dim);
@@ -46,6 +50,57 @@
     "Liberation Mono", monospace;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
+}
+
+/* Lightweight transitions: tab / panel switches fade in, buttons ease. */
+@keyframes fadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fade-slide {
+  animation: fadeSlide 0.22s ease both;
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.toast-in {
+  animation: toastIn 0.2s ease both;
+}
+
+@keyframes sheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.sheet-up {
+  animation: sheetUp 0.24s ease both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-slide,
+  .toast-in,
+  .sheet-up {
+    animation: none;
+  }
 }
 
 /* Phone tap targets: at least 32px tall. */

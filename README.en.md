@@ -101,7 +101,7 @@ The requirements and trading-rule design are the author's own; implementation wa
 
 ## Contact
 
-For questions and feature requests, please open an Issue — or reach out by email: 1549203873@qq.com
+For questions and feature requests, please open an Issue — or reach out by email: zyun67472@gmail.com
 
 ## Changelog
 

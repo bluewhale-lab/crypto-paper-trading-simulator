@@ -99,6 +99,10 @@ Margin-ratio warnings come in two stages: yellow, then red. A position's maximum
 
 The requirements and trading-rule design are the author's own; implementation was AI-assisted. It is a learning project: the point is not the UI, but getting the core exchange rules — slippage, fees, liquidation judgement, funding, and bill reconciliation — right, to the cent.
 
+## Contact
+
+For questions and feature requests, please open an Issue — or reach out by email: muse-ffa6@muse.ai
+
 ## Changelog
 
 - **v0.2.1** (2026-12-07): A brand-new visual design — pure-black background, fluorescent lime-green primary color, magenta for down moves, large rounded cards and capsule buttons; the old Binance-yellow palette is gone. Asset-card layering with a large total-equity figure, an integrated market card, more breathing room in the candlestick chart with refined moving-average/volume rendering, and a unified corner-radius system (24px large cards / 18px small cards / 22px dialogs). Also fixes mobile and desktop sizing (anti-overflow grid tracks, 2x2 24h stats, rebalanced three-column desktop layout). Visual-only update: features and trading rules unchanged. Also synced from the platform edition: order-book depth (10 levels per side) and candle volume data (read-only market data).

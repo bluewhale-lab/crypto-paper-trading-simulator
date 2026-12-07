@@ -14,6 +14,13 @@
 
 A paper-trading simulator wired to **real market data** (Binance public API) with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement.
 
+## 平台支持
+
+| 平台 | 支持情况 |
+| --- | --- |
+| 桌面端（Windows / macOS / Linux） | ✅ 本地部署 + 浏览器使用（当前版本） |
+| 移动端（iOS / Android） | 暂未推出原生 App；界面已做响应式适配，可在手机浏览器中使用 |
+
 ## 界面
 
 | 桌面端 | 移动端 |

@@ -12,6 +12,13 @@ Current version: **v0.2.1** (standalone edition: runs on your own machine, used 
 
 A cryptocurrency paper-trading simulator wired to **real market data** with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement. The prices are real, the money is fake, and the rules follow real-exchange conventions.
 
+## Platform support
+
+| Platform | Status |
+| --- | --- |
+| Desktop (Windows / macOS / Linux) | ✅ Runs locally, used in the browser (current release) |
+| Mobile (iOS / Android) | No native app yet; the UI is responsive and works in mobile browsers |
+
 ## Screenshots
 
 | Desktop | Mobile |

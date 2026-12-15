@@ -96,6 +96,9 @@ export const bills = sqliteTable("bills", {
 });
 
 // One row per finished round, written by the reset action before wiping.
+// equityCurve archives that round's full lifetime curve (JSON array of
+// { t, v, k }) so a reset never mixes rounds and the old trajectory stays
+// viewable; null for rounds finished before archiving existed.
 export const historyRounds = sqliteTable("history_rounds", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   finalEquity: real("final_equity").notNull(),
@@ -104,4 +107,5 @@ export const historyRounds = sqliteTable("history_rounds", {
   liquidationCount: integer("liquidation_count").notNull(),
   startedMs: integer("started_ms").notNull(),
   endedMs: integer("ended_ms").notNull(),
+  equityCurve: text("equity_curve"),
 });

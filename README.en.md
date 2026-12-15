@@ -2,13 +2,13 @@
 
 [中文](README.md) | English
 
-![Version](https://img.shields.io/badge/version-v0.2.1-blueviolet)
+![Version](https://img.shields.io/badge/version-v0.3.0-blueviolet)
 ![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
 ![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
 ![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Current version: **v0.2.1** (standalone edition: runs on your own machine, used from your browser. v0.2.1 is a visual-only update — features and trading rules unchanged)
+Current version: **v0.3.0** (standalone edition: runs on your own machine, used from your browser. v0.3.0 upgrades the equity-curve system to a full lifetime curve — trading rules unchanged)
 
 A cryptocurrency paper-trading simulator wired to **real market data** with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement. The prices are real, the money is fake, and the rules follow real-exchange conventions.
 
@@ -105,6 +105,7 @@ For questions and feature requests, please open an Issue — or reach out by ema
 
 ## Changelog
 
+- **v0.3.0** (2026-12-16): Equity-curve system upgrade — the hour/day/week/month/all period switcher is gone, replaced by a full lifetime equity curve: recorded continuously from account opening, full view by default, a detail mode you can swipe through, tap any point for its time, equity and change, all-time high/low/latest stats, and render-only downsampling that never deletes raw records. Recording rules: every fill is recorded, equity moves over 0.1% are recorded (at most one per 5 minutes), plus an hourly fallback point; unchanged equity no longer writes flat points. Resetting archives the whole curve into the round history, and each new round records independently. Visuals: thick glowing line with dot-gradient fill, a dashed 100k principal baseline with magenta fill below it, capsule labels for high/low/latest that never sit on the line, a dimmed reset button with confirmation, top safe-area padding, and the third ticker card fully visible. Trading rules unchanged; existing databases migrate automatically without data loss.
 - **v0.2.1** (2026-12-07): A brand-new visual design — pure-black background, fluorescent lime-green primary color, magenta for down moves, large rounded cards and capsule buttons; the old Binance-yellow palette is gone. Asset-card layering with a large total-equity figure, an integrated market card, more breathing room in the candlestick chart with refined moving-average/volume rendering, and a unified corner-radius system (24px large cards / 18px small cards / 22px dialogs). Also fixes mobile and desktop sizing (anti-overflow grid tracks, 2x2 24h stats, rebalanced three-column desktop layout). Visual-only update: features and trading rules unchanged. Also synced from the platform edition: order-book depth (10 levels per side) and candle volume data (read-only market data).
 - **v0.2** (2026-12-06): Standalone edition — no hosting-platform dependency; Bun local server + local SQLite, one-click start scripts (start.bat / start.sh), bilingual README.
 - **v0.1** (2026-12-06): First public release — spot and USDT-margined perpetual paper trading across 12 pairs, with slippage, fees, dynamic liquidation prices, funding settlement and five-line bills.

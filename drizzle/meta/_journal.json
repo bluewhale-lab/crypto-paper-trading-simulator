@@ -15,6 +15,13 @@
       "when": 1796565407892,
       "tag": "0002_exchange_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797352717888,
+      "tag": "0003_archive_equity_curve_in_history_rounds",
+      "breakpoints": true
     }
   ]
 }

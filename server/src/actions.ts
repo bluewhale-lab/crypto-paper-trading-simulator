@@ -7,7 +7,7 @@
 // all judged on 1-minute candles per the agreed rules.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./runtime";
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq, or } from "drizzle-orm";
 import * as schema from "./schema";
 
 // ---------------------------------------------------------------- constants
@@ -42,6 +42,17 @@ const MAINT_RATE = 0.005; // maintenance margin rate 0.5%
 const FUNDING_INTERVAL_MS = 8 * 3600 * 1000; // UTC 00:00 / 08:00 / 16:00
 const DEFAULT_FUNDING_RATE = 0.0001; // 0.01% fallback
 const MIN_ORDER_USDT = 10;
+// Equity-curve recording rules: a point is written only when a trade fills,
+// when equity has moved more than 0.1% since the last recorded point
+// (at most one such point per 5 minutes), or as an hourly fallback point.
+// Unchanged equity records nothing, so flat stretches stop burying the
+// moments that actually moved.
+const EQUITY_MOVE_RATE = 0.001; // 0.1%
+const EQUITY_MOVE_MIN_GAP_MS = 5 * 60 * 1000;
+const EQUITY_HOUR_MS = 3600 * 1000;
+// Recorded points are the account's lifetime history and are never deleted
+// or aggregated away server-side; when there are many, the client only
+// downsamples what it draws.
 
 // ------------------------------------------------------------------ helpers
 
@@ -401,7 +412,7 @@ async function ensureAccount(ctx: Ctx): Promise<Account> {
   const fresh: Account = {
     id: 1,
     cash: INITIAL_CASH,
-    equityCurve: JSON.stringify([{ t: now, v: INITIAL_CASH }]),
+    equityCurve: JSON.stringify([{ t: now, v: INITIAL_CASH, k: "open" }]),
     lastFundingMs:
       Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS,
     lastCheckMs: now,
@@ -857,6 +868,80 @@ async function runSettlement(
   return result;
 }
 
+// ---------------------------------------------------------- equity curve
+
+/** One recorded equity point. k: open | trade | move | hour | close (absent = legacy). */
+type CurvePoint = { t: number; v: number; k?: string };
+
+function parseCurve(raw: string): CurvePoint[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (pt): pt is CurvePoint =>
+        typeof pt === "object" && pt !== null &&
+        typeof (pt as { t?: unknown }).t === "number" &&
+        typeof (pt as { v?: unknown }).v === "number",
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Ensures every filled order (including liquidations and limit fills that
+ * happened while the user was away) has a trade point on the curve at its
+ * fill time. The value is the nearest recorded equity; direct market trades
+ * additionally get an exact post-trade point from buildState's forceTrade.
+ */
+async function synthesizeTradePoints(
+  ctx: Ctx,
+  points: CurvePoint[],
+  now: number,
+  skipRecent: boolean,
+): Promise<CurvePoint[]> {
+  if (points.length === 0) return points;
+  const db = ctx.db<typeof schema>();
+  const filled = await db
+    .select()
+    .from(schema.orders)
+    .where(
+      or(
+        eq(schema.orders.status, "filled"),
+        eq(schema.orders.status, "liquidated"),
+      ),
+    )
+    .orderBy(asc(schema.orders.id));
+  const sorted = [...points].sort((a, b) => a.t - b.t);
+  const tradeTimes = sorted.filter((p) => p.k === "trade").map((p) => p.t);
+  const added: CurvePoint[] = [];
+  let ptr = 0;
+  for (const o of filled) {
+    const t = o.filledMs;
+    if (t == null || t > now) continue;
+    // A just-executed direct trade gets its exact point via forceTrade;
+    // don't also synthesize an approximate one seconds away from it.
+    if (skipRecent && t >= now - 10 * 60 * 1000) continue;
+    if (tradeTimes.some((et) => Math.abs(et - t) <= 2_000)) continue;
+    while (ptr < sorted.length - 1 && (sorted[ptr + 1]?.t ?? Infinity) <= t) {
+      ptr++;
+    }
+    const before = sorted[ptr];
+    const after = sorted[ptr + 1];
+    const nearest =
+      before && after
+        ? t - before.t <= after.t - t
+          ? before
+          : after
+        : (before ?? after);
+    if (!nearest) continue;
+    added.push({ t, v: nearest.v, k: "trade" });
+    tradeTimes.push(t);
+  }
+  if (added.length === 0) return points;
+  return [...points, ...added].sort((a, b) => a.t - b.t);
+}
+
 // ------------------------------------------------------------- state output
 
 const tickerZ = z.object({
@@ -894,6 +979,10 @@ const historyZ = z.object({
   id: z.number(), finalEquity: z.number(), totalPnl: z.number(),
   tradeCount: z.number(), liquidationCount: z.number(),
   startedMs: z.number(), endedMs: z.number(),
+  // That round's archived lifetime curve (empty for pre-archive rounds).
+  equityCurve: z.array(
+    z.object({ t: z.number(), v: z.number(), k: z.string().optional() }),
+  ),
 });
 const stateResponse = z.object({
   marketOk: z.boolean(),
@@ -911,11 +1000,17 @@ const stateResponse = z.object({
   orders: z.array(orderZ),
   bills: z.array(billZ),
   history: z.array(historyZ),
-  equityCurve: z.array(z.object({ t: z.number(), v: z.number() })),
+  equityCurve: z.array(
+    z.object({ t: z.number(), v: z.number(), k: z.string().optional() }),
+  ),
 });
 type StateOut = z.infer<typeof stateResponse>;
 
-async function buildState(ctx: Ctx, market: Market | null): Promise<StateOut> {
+async function buildState(
+  ctx: Ctx,
+  market: Market | null,
+  opts?: { forceTrade?: boolean; tradeMs?: number },
+): Promise<StateOut> {
   const db = ctx.db<typeof schema>();
   const account = await ensureAccount(ctx);
   const now = Date.now();
@@ -995,31 +1090,44 @@ async function buildState(ctx: Ctx, market: Market | null): Promise<StateOut> {
   const totalEquity = money(account.cash + spotValue + posValue + frozen);
   const totalPnl = money(totalEquity - INITIAL_CASH);
 
-  // Equity curve snapshot (throttled to one point per ~45s).
-  let curve: { t: number; v: number }[] = [];
-  try {
-    const parsed: unknown = JSON.parse(account.equityCurve);
-    if (Array.isArray(parsed)) {
-      curve = parsed.filter(
-        (pt): pt is { t: number; v: number } =>
-          typeof pt === "object" && pt !== null &&
-          typeof (pt as { t?: unknown }).t === "number" &&
-          typeof (pt as { v?: unknown }).v === "number",
-      );
-    }
-  } catch {
-    curve = [];
-  }
+  // Equity curve: the account's full lifetime history. Backfill a trade
+  // point for every fill, then record a new point only on a trade fill, a
+  // >0.1% equity move, or the hourly fallback. Stored points are never
+  // deleted or aggregated; the client downsamples only what it draws.
+  let curve = parseCurve(account.equityCurve);
+  curve = await synthesizeTradePoints(ctx, curve, now, opts?.forceTrade === true);
+  curve = [...curve].sort((a, b) => a.t - b.t);
   if (market) {
     const last = curve[curve.length - 1];
-    if (!last || now - last.t >= 45000) {
-      curve.push({ t: now, v: totalEquity });
-      if (curve.length > 1200) curve = curve.filter((_, i) => i % 2 === 0);
-      await db
-        .update(schema.accountState)
-        .set({ equityCurve: JSON.stringify(curve) })
-        .where(eq(schema.accountState.id, 1));
+    if (opts?.forceTrade) {
+      // Stamp the point at the fill time itself so later backfill
+      // recognizes it as this trade's point and never duplicates it.
+      const tradeT = opts.tradeMs ?? now;
+      if (last && last.t === tradeT) {
+        curve[curve.length - 1] = { t: tradeT, v: totalEquity, k: "trade" };
+      } else {
+        curve.push({ t: tradeT, v: totalEquity, k: "trade" });
+        curve.sort((a, b) => a.t - b.t);
+      }
+    } else if (!last) {
+      curve.push({ t: now, v: totalEquity, k: "open" });
+    } else if (
+      totalEquity !== last.v &&
+      Math.abs(totalEquity - last.v) >
+        Math.max(1, Math.abs(last.v)) * EQUITY_MOVE_RATE &&
+      now - last.t >= EQUITY_MOVE_MIN_GAP_MS
+    ) {
+      curve.push({ t: now, v: totalEquity, k: "move" });
+    } else if (now - last.t >= EQUITY_HOUR_MS) {
+      curve.push({ t: now, v: totalEquity, k: "hour" });
     }
+  }
+  const serializedCurve = JSON.stringify(curve);
+  if (serializedCurve !== account.equityCurve) {
+    await db
+      .update(schema.accountState)
+      .set({ equityCurve: serializedCurve })
+      .where(eq(schema.accountState.id, 1));
   }
 
   const orderRows = await db
@@ -1092,6 +1200,7 @@ async function buildState(ctx: Ctx, market: Market | null): Promise<StateOut> {
       id: h.id, finalEquity: h.finalEquity, totalPnl: h.totalPnl,
       tradeCount: h.tradeCount, liquidationCount: h.liquidationCount,
       startedMs: h.startedMs, endedMs: h.endedMs,
+      equityCurve: parseCurve(h.equityCurve ?? "[]"),
     })),
     equityCurve: curve,
   };
@@ -1212,6 +1321,7 @@ export const Actions = {
           description: `${sym} 现货市价买入 ${qty} @ ${exec}`,
           grossPnl: 0, fee, slippage, funding: 0, net: money(-fee - slippage),
         });
+        await buildState(ctx, market, { forceTrade: true, tradeMs: now });
         ctx.invalidateQueries();
         return { ok: true, message: `买入成交：${qty} ${sym} @ ${exec}` };
       }
@@ -1284,6 +1394,7 @@ export const Actions = {
           description: `${sym} 现货市价卖出 ${sellQty} @ ${exec}`,
           grossPnl: gross, fee, slippage, funding: 0, net,
         });
+        await buildState(ctx, market, { forceTrade: true, tradeMs: now });
         ctx.invalidateQueries();
         return { ok: true, message: `卖出成交：${sellQty} ${sym} @ ${exec}` };
       }
@@ -1376,6 +1487,7 @@ export const Actions = {
           grossPnl: 0, fee: openFee, slippage, funding: 0,
           net: money(-openFee - slippage),
         });
+        await buildState(ctx, market, { forceTrade: true, tradeMs: now });
         ctx.invalidateQueries();
         return {
           ok: true,
@@ -1480,6 +1592,7 @@ export const Actions = {
         slippage: closeSlippage,
         funding: 0, net: money(grossRef - closeFee - closeSlippage),
       });
+      await buildState(ctx, market, { forceTrade: true, tradeMs: now });
       ctx.invalidateQueries();
       return {
         ok: true,
@@ -1527,7 +1640,7 @@ export const Actions = {
 
   resetAccount: defineAction({
     description:
-      "重置模拟账户：把本轮成绩存入历史战绩，然后清仓清账、恢复 100,000 USDT 本金。",
+      "重置模拟账户：把本轮成绩与整条资产曲线归档进历史战绩，然后清仓清账、恢复 100,000 USDT 本金，新一轮独立记账。",
     request: z.object({}),
     response: okResponse,
     async handler(ctx): Promise<OkOut> {
@@ -1545,6 +1658,18 @@ export const Actions = {
         (p) => p.status === "liquidated",
       ).length;
       const now = Date.now();
+      // Archive this round's whole lifetime curve, closed with a final
+      // point at the reset moment, before the new round starts from a
+      // fresh opening point — rounds never mix.
+      const archivedCurve = [...state.equityCurve];
+      const lastArchived = archivedCurve[archivedCurve.length - 1];
+      if (lastArchived && lastArchived.t === now) {
+        archivedCurve[archivedCurve.length - 1] = {
+          t: now, v: state.account.totalEquity, k: "close",
+        };
+      } else {
+        archivedCurve.push({ t: now, v: state.account.totalEquity, k: "close" });
+      }
       await db.insert(schema.historyRounds).values({
         finalEquity: state.account.totalEquity,
         totalPnl: state.account.totalPnl,
@@ -1552,6 +1677,7 @@ export const Actions = {
         liquidationCount,
         startedMs: account.roundStartedMs,
         endedMs: now,
+        equityCurve: JSON.stringify(archivedCurve),
       });
       await db.delete(schema.orders);
       await db.delete(schema.futuresPositions);
@@ -1561,7 +1687,7 @@ export const Actions = {
         .update(schema.accountState)
         .set({
           cash: INITIAL_CASH,
-          equityCurve: JSON.stringify([{ t: now, v: INITIAL_CASH }]),
+          equityCurve: JSON.stringify([{ t: now, v: INITIAL_CASH, k: "open" }]),
           lastFundingMs:
             Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS,
           lastCheckMs: now,
@@ -1593,6 +1719,7 @@ export const Actions = {
         };
       }
       const r = await runSettlement(ctx, market);
+      await buildState(ctx, market);
       if (r.fills + r.liquidations + r.fundingEvents > 0) {
         ctx.invalidateQueries();
       }

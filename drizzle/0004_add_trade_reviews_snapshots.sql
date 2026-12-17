@@ -1,0 +1,42 @@
+ALTER TABLE orders ADD COLUMN open_reason TEXT NOT NULL DEFAULT '';
+--> statement-breakpoint
+CREATE TABLE trade_reviews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL,
+  leverage INTEGER,
+  qty REAL NOT NULL,
+  margin REAL,
+  position_id INTEGER,
+  status TEXT NOT NULL,
+  open_ms INTEGER NOT NULL,
+  open_price REAL NOT NULL,
+  open_ref_price REAL,
+  open_funding_rate REAL,
+  open_equity REAL,
+  open_position_ratio REAL,
+  open_snapshot TEXT,
+  close_ms INTEGER,
+  close_price REAL,
+  close_ref_price REAL,
+  close_funding_rate REAL,
+  close_equity REAL,
+  close_position_ratio REAL,
+  close_snapshot TEXT,
+  max_upnl REAL,
+  max_upnl_ms INTEGER,
+  max_upnl_price REAL,
+  min_upnl REAL,
+  min_upnl_ms INTEGER,
+  min_upnl_price REAL,
+  gross_pnl REAL,
+  funding_total REAL NOT NULL DEFAULT 0,
+  net_pnl REAL,
+  open_reason TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT '',
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+--> statement-breakpoint
+CREATE INDEX trade_reviews_position_idx ON trade_reviews (position_id);

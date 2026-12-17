@@ -50,6 +50,9 @@ export const orders = sqliteTable("orders", {
   fundingTotal: real("funding_total").notNull().default(0),
   netPnl: real("net_pnl"),
   positionId: integer("position_id"),
+  // Optional reason typed at placement; carried into the trade review
+  // snapshot when a limit order eventually fills.
+  openReason: text("open_reason").notNull().default(""),
   note: text("note").notNull().default(""),
   createdMs: integer("created_ms").notNull(),
   filledMs: integer("filled_ms"),
@@ -108,4 +111,61 @@ export const historyRounds = sqliteTable("history_rounds", {
   startedMs: integer("started_ms").notNull(),
   endedMs: integer("ended_ms").notNull(),
   equityCurve: text("equity_curve"),
+});
+
+// One row per reviewed trade, written ONLY when a trade actually fills
+// (futures open / close / liquidation, spot buy / sell) — no operation,
+// no record. Each event stores the scene exactly as it was: 80 x 15m and
+// 60 x 1h candles with volume ending at the event, the price, funding
+// rate, total equity and position ratio at that moment. Futures rows
+// pair the open and close snapshots of one position and track the best
+// and worst unrealized PnL seen while it was held. Rows survive account
+// resets (they are the trading journal, not account state); open fields
+// stay null when a position opened before reviews existed.
+export const tradeReviews = sqliteTable("trade_reviews", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["futures", "spot"] }).notNull(),
+  symbol: text("symbol").notNull(),
+  side: text("side", { enum: ["buy", "sell", "long", "short"] }).notNull(),
+  leverage: integer("leverage"),
+  qty: real("qty").notNull(),
+  margin: real("margin"),
+  positionId: integer("position_id"),
+  // "reset": position was still open when the account was reset, so the
+  // journal row is closed out at the reset moment instead of showing
+  // 持仓中 forever for a position that no longer exists.
+  status: text("status", {
+    enum: ["open", "closed", "liquidated", "filled", "reset"],
+  }).notNull(),
+  openMs: integer("open_ms").notNull(),
+  openPrice: real("open_price").notNull(),
+  openRefPrice: real("open_ref_price"),
+  openFundingRate: real("open_funding_rate"),
+  openEquity: real("open_equity"),
+  // Margin (futures) or trade amount (spot) as % of total equity.
+  openPositionRatio: real("open_position_ratio"),
+  // JSON { source, capturedMs, m15: Candle[80], h1: Candle[60] }.
+  openSnapshot: text("open_snapshot"),
+  closeMs: integer("close_ms"),
+  closePrice: real("close_price"),
+  closeRefPrice: real("close_ref_price"),
+  closeFundingRate: real("close_funding_rate"),
+  closeEquity: real("close_equity"),
+  closePositionRatio: real("close_position_ratio"),
+  closeSnapshot: text("close_snapshot"),
+  // Best / worst unrealized PnL observed while held (price move only,
+  // before fees), with the moment and price that produced it.
+  maxUpnl: real("max_upnl"),
+  maxUpnlMs: integer("max_upnl_ms"),
+  maxUpnlPrice: real("max_upnl_price"),
+  minUpnl: real("min_upnl"),
+  minUpnlMs: integer("min_upnl_ms"),
+  minUpnlPrice: real("min_upnl_price"),
+  grossPnl: real("gross_pnl"),
+  fundingTotal: real("funding_total").notNull().default(0),
+  netPnl: real("net_pnl"),
+  openReason: text("open_reason").notNull().default(""),
+  reviewNote: text("review_note").notNull().default(""),
+  createdMs: integer("created_ms").notNull(),
+  updatedMs: integer("updated_ms").notNull(),
 });

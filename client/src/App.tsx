@@ -96,7 +96,7 @@ function smaAt(candles: Candle[], period: number, i: number): number | null {
 }
 
 type CostLine = { price: number; label: string; color: string };
-type TradeMarker = { t: number; buy: boolean; text: string };
+type TradeMarker = { t: number; buy: boolean; text: string; label?: string };
 
 function KlineChart({
   candles,
@@ -283,7 +283,7 @@ function KlineChart({
                   x={x} y={cy + 3.5} textAnchor="middle"
                   fill="#ffffff" fontSize={9.5} fontWeight={700}
                 >
-                  {m.buy ? "B" : "S"}
+                  {m.label ?? (m.buy ? "B" : "S")}
                 </text>
               </g>,
             ];
@@ -1201,8 +1201,10 @@ function OrderPanel({
   showToast: (kind: "ok" | "err", text: string) => void;
 }) {
   const queryClient = useQueryClient();
-  const invalidate = () =>
+  const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["state"] });
+    queryClient.invalidateQueries({ queryKey: ["reviews"] });
+  };
   const [mode, setMode] = useState<"spot" | "futures">("spot");
 
   // spot form
@@ -1218,6 +1220,8 @@ function OrderPanel({
   const [margin, setMargin] = useState("");
   const [leverage, setLeverage] = useState(10);
   const [futLimit, setFutLimit] = useState("");
+  // Optional reason, stored into the trade review snapshot on fill.
+  const [reason, setReason] = useState("");
 
   const holding = state.holdings.find((h) => h.symbol === symbol);
   const price = ticker?.price ?? 0;
@@ -1230,6 +1234,7 @@ function OrderPanel({
       api.placeSpotOrder(args),
     onSuccess: (r) => {
       showToast("ok", r.message);
+      setReason("");
       invalidate();
     },
     onError: (e) => showToast("err", e instanceof Error ? e.message : String(e)),
@@ -1239,6 +1244,7 @@ function OrderPanel({
       api.placeFuturesOrder(args),
     onSuccess: (r) => {
       showToast("ok", r.message);
+      setReason("");
       invalidate();
     },
     onError: (e) => showToast("err", e instanceof Error ? e.message : String(e)),
@@ -1297,6 +1303,7 @@ function OrderPanel({
         type: spotType,
         amountUsdt: amountNum,
         limitPrice: spotType === "limit" ? limitNum : undefined,
+        reason: reason.trim() || undefined,
       });
     } else {
       if (!(sellQtyNum > 0)) return showToast("err", "请填写卖出数量");
@@ -1311,6 +1318,7 @@ function OrderPanel({
         type: spotType,
         qty: sellQtyNum,
         limitPrice: spotType === "limit" ? limitNum : undefined,
+        reason: reason.trim() || undefined,
       });
     }
   };
@@ -1327,6 +1335,7 @@ function OrderPanel({
       margin: marginNum,
       leverage,
       limitPrice: futType === "limit" ? futLimitNum : undefined,
+      reason: reason.trim() || undefined,
     });
   };
 
@@ -1456,6 +1465,19 @@ function OrderPanel({
               <span>预计手续费 (0.1%)</span>
               <span className="num text-[var(--text)]">{spotEstFee > 0 ? `${fmtMoney(spotEstFee)} USDT` : "—"}</span>
             </div>
+          </div>
+          <div>
+            <label htmlFor="spot-reason" className="mb-1 block text-xs text-[var(--dim)]">
+              {spotSide === "buy" ? "买入理由（可选，存进复盘）" : "卖出理由（可选，存进复盘）"}
+            </label>
+            <input
+              id="spot-reason"
+              {...FIELDS.placeSpotOrder.reason}
+              className="w-full rounded-full border border-[var(--border)] bg-[#000000] px-4 py-2.5 text-[14px] text-[var(--text)] outline-none transition-colors placeholder:text-[#55555e] focus:border-[#b8f135]"
+              placeholder="为什么下这一单？"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+            />
           </div>
           <button
             type="button"
@@ -1589,6 +1611,19 @@ function OrderPanel({
                 {futEstLiq > 0 ? fmtPrice(futEstLiq, priceDec) : "—"}
               </span>
             </div>
+          </div>
+          <div>
+            <label htmlFor="fut-reason" className="mb-1 block text-xs text-[var(--dim)]">
+              开仓理由（可选，存进复盘）
+            </label>
+            <input
+              id="fut-reason"
+              {...FIELDS.placeFuturesOrder.reason}
+              className="w-full rounded-full border border-[var(--border)] bg-[#000000] px-4 py-2.5 text-[14px] text-[var(--text)] outline-none transition-colors placeholder:text-[#55555e] focus:border-[#b8f135]"
+              placeholder="为什么开这一仓？看到什么信号？"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+            />
           </div>
           <button
             type="button"
@@ -1780,12 +1815,518 @@ function RulesSection() {
               <li><strong className="text-[var(--text)]">爆仓判定</strong>：逐仓模式，维持保证金率 0.5%。每次刷新用最新 1 分钟 K 线的高低价判定（多头看最低价、空头看最高价是否触及动态爆仓价），触发后按爆仓价结算并锁定仓位；爆仓价随保证金被手续费、资金费侵蚀而动态变化，持仓面板实时展示。单仓最大亏损为该仓保证金，不倒欠、不影响其他仓位。</li>
               <li><strong className="text-[var(--text)]">资金费率</strong>：每 8 小时结算一次，对齐 UTC 00:00 / 08:00 / 16:00（北京时间 08:00 / 16:00 / 24:00），费率取币安合约的真实当前费率（取不到时按 0.01%）；费率为正时多头支付、空头收取，为负时反之，金额 = 持仓名义价值 × 费率，从该仓保证金中扣加，每次结算生成账单。离线期间错过的结算会在下次刷新时补结。</li>
               <li><strong className="text-[var(--text)]">账单</strong>：每笔完成的交易都分列毛盈亏、手续费、滑点成本、资金费、净盈亏五项，可在「账单」页签逐笔核对。价格按币安该交易对精度、金额保留 2 位小数，全局一致。</li>
+              <li><strong className="text-[var(--text)]">交易复盘</strong>：只在成交时记录——每笔开仓、平仓（含爆仓与现货成交）自动留存当时现场：15 分钟 K 线 80 根 + 1 小时 K 线 60 根带成交量，以及当时价格、资金费率、净值、仓位占比；持仓期间跟踪最大浮盈 / 浮亏。下单时可填开仓理由，事后在「复盘」页签点开一笔看 K 线图上的开仓 / 平仓点并补复盘笔记。无操作不记录，国际新闻不存、复盘时按时间上网对照；重置账户不清复盘记录，重置时还开着的仓位在复盘里标为「重置清仓」。</li>
               <li><strong className="text-[var(--text)]">资产曲线</strong>：全生命周期一条曲线，自开户起连续记录——成交时必记、总资产变动超过 0.1% 时记、每小时保底记一次，记录点持久保存不删除（点多时只对画面降采样）。默认显示开户至今全貌，切「细看」可左右滑动回看全部历史，点按看某时刻资产与变化；重置账户时整条曲线归档到「历史战绩」，新一轮独立记录。</li>
             </ul>
           </div>
         </div>
       </div>
     </section>
+  );
+}
+
+// ------------------------------------------------------------ trade reviews
+//
+// One record per filled trade, captured at the fill itself: open and
+// close scenes (80 x 15m + 60 x 1h candles with volume), price, funding
+// rate, equity, position ratio, best/worst unrealized PnL while held,
+// plus the trader's own open reason and review note. Nothing is stored
+// when nothing trades.
+
+type ReviewSummary = ApiResponse<typeof api, "getReviews">["reviews"][number];
+type ReviewDetail = ApiResponse<typeof api, "getReviewDetail">["review"];
+
+const REVIEW_STATUS: Record<string, { label: string; color: string }> = {
+  open: { label: "持仓中", color: WARN },
+  closed: { label: "已平仓", color: UP },
+  liquidated: { label: "已爆仓", color: DOWN },
+  filled: { label: "已成交", color: UP },
+  reset: { label: "重置清仓", color: "#8a8a93" },
+};
+
+function reviewSideLabel(r: { kind: string; side: string; leverage: number | null }): string {
+  if (r.kind === "spot") return r.side === "buy" ? "现货买入" : "现货卖出";
+  return `${r.side === "long" ? "做多" : "做空"} ${r.leverage ?? 1}×`;
+}
+
+function fmtDuration(ms: number): string {
+  const mins = Math.max(0, Math.round(ms / 60000));
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const m = mins % 60;
+  if (d > 0) return `${d}天${h}小时${m}分`;
+  if (h > 0) return `${h}小时${m}分`;
+  return `${m}分钟`;
+}
+
+function fmtFundingRate(r: number | null): string {
+  return r == null ? "—" : `${(r * 100).toFixed(4)}%`;
+}
+
+function ReviewStat({
+  label,
+  value,
+  color,
+  sub,
+}: {
+  label: string;
+  value: string;
+  color?: string;
+  sub?: string;
+}) {
+  return (
+    <span className="text-[var(--dim)]">
+      {label}
+      <br />
+      <span className="text-[13px]" style={{ color: color ?? "var(--text)" }}>
+        {value}
+      </span>
+      {sub && (
+        <>
+          <br />
+          <span className="text-[11px]">{sub}</span>
+        </>
+      )}
+    </span>
+  );
+}
+
+function ReviewNotes({
+  review,
+  showToast,
+}: {
+  review: ReviewDetail;
+  showToast: (kind: "ok" | "err", text: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [reason, setReason] = useState(review.openReason);
+  const [note, setNote] = useState(review.reviewNote);
+  const save = useMutation({
+    mutationFn: async () =>
+      api.updateReview({ id: review.id, openReason: reason, reviewNote: note }),
+    onSuccess: (r) => {
+      showToast("ok", r.message);
+      queryClient.invalidateQueries({ queryKey: ["reviews"] });
+      queryClient.invalidateQueries({ queryKey: ["review", review.id] });
+    },
+    onError: (e) =>
+      showToast("err", e instanceof Error ? e.message : String(e)),
+  });
+  const dirty = reason !== review.openReason || note !== review.reviewNote;
+  const areaCls =
+    "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[#000000] px-3.5 py-2.5 text-[14px] leading-relaxed text-[var(--text)] outline-none transition-colors placeholder:text-[#55555e] focus:border-[#b8f135]";
+  return (
+    <div className="mt-3 space-y-3">
+      <div>
+        <label
+          htmlFor={`review-reason-${review.id}`}
+          className="mb-1 block text-xs text-[var(--dim)]"
+        >
+          {review.kind === "spot" ? "下单理由" : "开仓理由"}
+        </label>
+        <textarea
+          id={`review-reason-${review.id}`}
+          {...FIELDS.updateReview.openReason}
+          className={areaCls}
+          rows={2}
+          placeholder="当时为什么下这一单？看到什么信号、什么位置？"
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+        />
+      </div>
+      <div>
+        <label
+          htmlFor={`review-note-${review.id}`}
+          className="mb-1 block text-xs text-[var(--dim)]"
+        >
+          复盘笔记
+        </label>
+        <textarea
+          id={`review-note-${review.id}`}
+          {...FIELDS.updateReview.reviewNote}
+          className={areaCls}
+          rows={3}
+          placeholder="这笔做对了什么、错在哪？下次同样的盘面怎么处理？"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+        />
+      </div>
+      <button
+        type="button"
+        disabled={!dirty || save.isPending}
+        onClick={() => save.mutate()}
+        className="min-h-[40px] rounded-full px-5 text-sm font-bold transition-all active:scale-[0.97] disabled:opacity-40"
+        style={{ background: ACCENT, color: "#000000" }}
+      >
+        {save.isPending ? "保存中…" : "保存理由与笔记"}
+      </button>
+    </div>
+  );
+}
+
+function ReviewDetailView({
+  id,
+  showToast,
+}: {
+  id: number;
+  showToast: (kind: "ok" | "err", text: string) => void;
+}) {
+  const detail = useQuery({
+    queryKey: ["review", id],
+    queryFn: () => api.getReviewDetail({ id }),
+  });
+  const [snapPick, setSnapPick] = useState<"open" | "close" | null>(null);
+  const [interval, setIntervalKey] = useState<"15m" | "1h">("15m");
+  const r = detail.data?.review;
+  if (detail.isPending) {
+    return <p className="py-4 text-center text-sm text-[var(--dim)]">复盘现场加载中…</p>;
+  }
+  if (detail.isError || !r) {
+    return (
+      <p className="py-4 text-center text-sm" style={{ color: DOWN }}>
+        复盘记录加载失败，请稍后重试
+      </p>
+    );
+  }
+  const dec = r.priceDec;
+  const isLongSide = r.side === "long" || r.side === "buy";
+  // Default to the close scene, but only when its snapshot actually has
+  // candles — a failed close capture must not hide a good open scene
+  // behind an empty chart.
+  const snapHasCandles = (
+    s: ReviewDetail["openSnapshot"],
+  ): boolean => s != null && (s.m15.length > 0 || s.h1.length > 0);
+  const snapSide =
+    snapPick ??
+    (snapHasCandles(r.closeSnapshot)
+      ? "close"
+      : snapHasCandles(r.openSnapshot)
+        ? "open"
+        : r.closeSnapshot
+          ? "close"
+          : "open");
+  const snapshot = snapSide === "close" ? r.closeSnapshot : r.openSnapshot;
+  const candles = snapshot
+    ? interval === "15m"
+      ? snapshot.m15
+      : snapshot.h1
+    : [];
+  const markers: TradeMarker[] = [
+    {
+      t: r.openMs,
+      buy: isLongSide,
+      label: r.kind === "spot" ? (r.side === "buy" ? "买" : "卖") : "开",
+      text: `${r.kind === "spot" ? "成交" : "开仓"} ${fmtDateTime(r.openMs)} @ ${fmtPrice(r.openPrice, dec)}`,
+    },
+  ];
+  if (r.closeMs != null && r.closePrice != null) {
+    markers.push({
+      t: r.closeMs,
+      buy: !isLongSide,
+      label: "平",
+      text: `${r.status === "liquidated" ? "爆仓" : "平仓"} ${fmtDateTime(r.closeMs)} @ ${fmtPrice(r.closePrice, dec)}`,
+    });
+  }
+  const costLines: CostLine[] = [
+    {
+      price: r.openPrice,
+      label: r.kind === "spot" ? "成交价" : "开仓价",
+      color: isLongSide ? UP : DOWN,
+    },
+  ];
+  if (r.closePrice != null) {
+    costLines.push({
+      price: r.closePrice,
+      label: r.status === "liquidated" ? "爆仓价" : "平仓价",
+      color: isLongSide ? DOWN : UP,
+    });
+  }
+  const markerInRange = (t: number) =>
+    candles.length > 0 &&
+    t >= (candles[0]?.t ?? Infinity) &&
+    t < (candles[candles.length - 1]?.t ?? 0) + INTERVAL_MS[interval];
+  const openInRange = markerInRange(r.openMs);
+  const closeInRange = r.closeMs != null && markerInRange(r.closeMs);
+
+  return (
+    <div className="fade-slide mt-3 border-t border-[var(--border)] pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <div
+          className="flex rounded-full bg-[#000000] p-1"
+          role="group"
+          aria-label="复盘现场选择"
+        >
+          {(
+            r.kind === "spot"
+              ? [
+                  { key: "open" as const, label: "成交现场", has: r.openSnapshot != null },
+                ]
+              : [
+                  { key: "open" as const, label: "开仓现场", has: r.openSnapshot != null },
+                  { key: "close" as const, label: r.status === "liquidated" ? "爆仓现场" : "平仓现场", has: r.closeSnapshot != null },
+                ]
+          ).map((o) => (
+            <button
+              key={o.key}
+              type="button"
+              disabled={!o.has}
+              aria-pressed={snapSide === o.key}
+              onClick={() => setSnapPick(o.key)}
+              className="min-h-[34px] rounded-full px-3.5 text-sm font-medium transition-all active:scale-[0.97] disabled:opacity-35"
+              style={{
+                background: snapSide === o.key ? "var(--surface2)" : "transparent",
+                color: snapSide === o.key ? ACCENT : "var(--dim)",
+              }}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        <div className="w-[168px]">
+          <Seg
+            ariaLabel="复盘 K 线周期"
+            value={interval}
+            onChange={setIntervalKey}
+            options={[
+              { key: "15m", label: "15分钟" },
+              { key: "1h", label: "1小时" },
+            ]}
+          />
+        </div>
+        <span className="num text-[11px] text-[var(--dim)]">
+          {interval === "15m" ? "80 根" : "60 根"} · 含成交量
+          {snapshot ? ` · 来源 ${snapshot.source}` : ""}
+        </span>
+      </div>
+
+      <div className="mt-2 min-w-0">
+        {candles.length > 0 ? (
+          <KlineChart
+            candles={candles}
+            priceDec={dec}
+            costLines={costLines}
+            markers={markers}
+            intervalMs={INTERVAL_MS[interval]}
+            chartKey={`review-${r.id}-${snapSide}-${interval}`}
+          />
+        ) : (
+          <p className="py-6 text-center text-sm text-[var(--dim)]">
+            {snapshot
+              ? "这份快照的 K 线当时抓取失败，只有下方数据留存"
+              : r.kind === "futures" && snapSide === "open"
+                ? "开仓现场未留存（此仓开于复盘功能上线前），平仓现场已记录"
+                : "暂无这份现场快照"}
+          </p>
+        )}
+      </div>
+      {candles.length > 0 && (
+        <p className="num mt-1 text-[11px] text-[var(--dim)]">
+          <span style={{ color: isLongSide ? UP : DOWN }}>
+            {r.kind === "spot" ? "成交" : "开仓"} {fmtDateTime(r.openMs)} @ {fmtPrice(r.openPrice, dec)}
+            {openInRange ? "" : "（不在本图范围）"}
+          </span>
+          {r.closeMs != null && r.closePrice != null && (
+            <span style={{ color: isLongSide ? DOWN : UP }}>
+              {"  ·  "}
+              {r.status === "liquidated" ? "爆仓" : "平仓"} {fmtDateTime(r.closeMs)} @ {fmtPrice(r.closePrice, dec)}
+              {closeInRange ? "" : "（不在本图范围）"}
+            </span>
+          )}
+          {"  ·  点标记看详情"}
+        </p>
+      )}
+
+      <div className="num mt-3 grid grid-cols-3 gap-x-3 gap-y-2.5 text-xs sm:grid-cols-5">
+        <ReviewStat label={r.kind === "spot" ? "成交价" : "开仓价"} value={fmtPrice(r.openPrice, dec)} sub={fmtDateTime(r.openMs)} />
+        {r.closePrice != null && (
+          <ReviewStat
+            label={r.status === "liquidated" ? "爆仓价" : "平仓价"}
+            value={fmtPrice(r.closePrice, dec)}
+            sub={r.closeMs != null ? fmtDateTime(r.closeMs) : undefined}
+          />
+        )}
+        <ReviewStat label="数量" value={`${fmtQty(r.qty, r.qtyDec)} ${r.symbol}`} />
+        {r.margin != null && (
+          <ReviewStat label="保证金" value={`${fmtMoney(r.margin)} USDT`} />
+        )}
+        {r.closeMs != null && (
+          <ReviewStat label="持仓时长" value={fmtDuration(r.closeMs - r.openMs)} />
+        )}
+        <ReviewStat
+          label="开仓时净值"
+          value={r.openEquity != null ? fmtMoney(r.openEquity) : "—"}
+          sub={r.openPositionRatio != null ? `仓位占比 ${r.openPositionRatio.toFixed(2)}%` : undefined}
+        />
+        {r.closePrice != null && (
+          <ReviewStat
+            label="平仓时净值"
+            value={r.closeEquity != null ? fmtMoney(r.closeEquity) : "—"}
+            sub={r.closePositionRatio != null ? `仓位占比 ${r.closePositionRatio.toFixed(2)}%` : undefined}
+          />
+        )}
+        <ReviewStat label="资金费率（开仓时）" value={fmtFundingRate(r.openFundingRate)} />
+        {r.closePrice != null && (
+          <ReviewStat label="资金费率（平仓时）" value={fmtFundingRate(r.closeFundingRate)} />
+        )}
+        {r.kind === "futures" && (
+          <>
+            <ReviewStat
+              label="最大浮盈"
+              value={r.maxUpnl != null ? fmtSigned(r.maxUpnl) : "—"}
+              color={r.maxUpnl != null ? pnlColor(r.maxUpnl) : undefined}
+              sub={
+                r.maxUpnlPrice != null
+                  ? `@ ${fmtPrice(r.maxUpnlPrice, dec)}${r.maxUpnlMs != null ? ` · ${fmtDateTime(r.maxUpnlMs)}` : ""}`
+                  : undefined
+              }
+            />
+            <ReviewStat
+              label="最大浮亏"
+              value={r.minUpnl != null ? fmtSigned(r.minUpnl) : "—"}
+              color={r.minUpnl != null ? pnlColor(r.minUpnl) : undefined}
+              sub={
+                r.minUpnlPrice != null
+                  ? `@ ${fmtPrice(r.minUpnlPrice, dec)}${r.minUpnlMs != null ? ` · ${fmtDateTime(r.minUpnlMs)}` : ""}`
+                  : undefined
+              }
+            />
+          </>
+        )}
+        {r.grossPnl != null && (
+          <ReviewStat label="毛盈亏" value={fmtSigned(r.grossPnl)} color={pnlColor(r.grossPnl)} />
+        )}
+        {r.kind === "futures" && (
+          <ReviewStat
+            label="资金费合计"
+            value={fmtSigned(-r.fundingTotal)}
+            color={pnlColor(-r.fundingTotal)}
+          />
+        )}
+        {r.netPnl != null && (
+          <ReviewStat label="净盈亏" value={`${fmtSigned(r.netPnl)} USDT`} color={pnlColor(r.netPnl)} />
+        )}
+      </div>
+      {r.kind === "futures" && (
+        <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+          最大浮盈 / 浮亏按持仓期间每分钟 K 线极值跟踪（未扣手续费与资金费），每次刷新与每小时结算时更新。
+        </p>
+      )}
+
+      <ReviewNotes key={r.id} review={r} showToast={showToast} />
+    </div>
+  );
+}
+
+function ReviewSection({
+  showToast,
+}: {
+  showToast: (kind: "ok" | "err", text: string) => void;
+}) {
+  const list = useQuery({
+    queryKey: ["reviews"],
+    queryFn: () => api.getReviews({}),
+  });
+  const [openId, setOpenId] = useState<number | null>(null);
+  const reviews: ReviewSummary[] = list.data?.reviews ?? [];
+  if (list.isPending) {
+    return <p className="py-6 text-center text-sm text-[var(--dim)]">复盘记录加载中…</p>;
+  }
+  if (list.isError) {
+    return (
+      <p className="py-6 text-center text-sm" style={{ color: DOWN }}>
+        复盘记录加载失败，请稍后重试
+      </p>
+    );
+  }
+  return (
+    <div className="space-y-2">
+      <p className="px-1 pb-1 text-xs leading-relaxed text-[var(--dim)]">
+        每笔开仓、平仓（含爆仓与现货成交）自动留存当时现场：15 分钟 K 线 80 根 + 1
+        小时 K 线 60 根带成交量，以及当时价格、资金费率、净值与仓位占比。无操作不记录。点开一笔看
+        K 线图上的开仓 / 平仓点，国际新闻复盘时按时间上网对照。
+      </p>
+      {reviews.length === 0 && (
+        <p className="py-6 text-center text-sm text-[var(--dim)]">
+          暂无复盘记录，下一笔成交起自动留存现场
+        </p>
+      )}
+      {reviews.map((r) => {
+        const st = REVIEW_STATUS[r.status] ?? { label: r.status, color: "#8a8a93" };
+        const isLongSide = r.side === "long" || r.side === "buy";
+        const expanded = openId === r.id;
+        return (
+          <div
+            key={r.id}
+            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-3"
+          >
+            <button
+              type="button"
+              aria-expanded={expanded}
+              aria-label={`${r.symbol} ${reviewSideLabel(r)} 复盘详情`}
+              onClick={() => setOpenId(expanded ? null : r.id)}
+              className="w-full text-left"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="num text-sm">
+                  <span className="font-medium">{r.symbol}/USDT</span>{" "}
+                  <span style={{ color: isLongSide ? UP : DOWN }}>
+                    {reviewSideLabel(r)}
+                  </span>{" "}
+                  <span className="text-[var(--dim)]">
+                    {fmtPrice(r.openPrice, r.priceDec)}
+                    {r.closePrice != null
+                      ? ` → ${fmtPrice(r.closePrice, r.priceDec)}`
+                      : ""}
+                    {" · "}
+                    {fmtDateTime(r.openMs)}
+                    {r.closeMs != null ? ` → ${fmtDateTime(r.closeMs)}` : ""}
+                  </span>
+                </div>
+                <span className="flex items-center gap-2">
+                  {r.netPnl != null && (
+                    <span
+                      className="num text-sm font-semibold"
+                      style={{ color: pnlColor(r.netPnl) }}
+                    >
+                      {fmtSigned(r.netPnl)}
+                    </span>
+                  )}
+                  <span
+                    className="rounded-full px-2 py-0.5 text-xs font-medium"
+                    style={{ color: st.color, border: `1px solid ${st.color}` }}
+                  >
+                    {st.label}
+                  </span>
+                  <ChevronIcon open={expanded} />
+                </span>
+              </div>
+              <div className="num mt-1 flex flex-wrap gap-x-3 text-xs text-[var(--dim)]">
+                {r.kind === "futures" && r.maxUpnl != null && (
+                  <span>
+                    最大浮盈{" "}
+                    <span style={{ color: pnlColor(r.maxUpnl) }}>
+                      {fmtSigned(r.maxUpnl)}
+                    </span>
+                  </span>
+                )}
+                {r.kind === "futures" && r.minUpnl != null && (
+                  <span>
+                    最大浮亏{" "}
+                    <span style={{ color: pnlColor(r.minUpnl) }}>
+                      {fmtSigned(r.minUpnl)}
+                    </span>
+                  </span>
+                )}
+                {r.hasReason && <span style={{ color: ACCENT }}>已写开仓理由</span>}
+                {r.hasNote && <span style={{ color: ACCENT }}>已写复盘笔记</span>}
+                {!expanded && <span>点开看现场 K 线</span>}
+              </div>
+            </button>
+            {expanded && <ReviewDetailView id={r.id} showToast={showToast} />}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1815,22 +2356,25 @@ function BottomTabs({
   onClosePosition,
   onCancelOrder,
   cancellingId,
+  showToast,
 }: {
   state: State;
   onClosePosition: (p: Position) => void;
   onCancelOrder: (id: number) => void;
   cancellingId: number | null;
+  showToast: (kind: "ok" | "err", text: string) => void;
 }) {
-  const [tab, setTab] = useState<"positions" | "pending" | "orders" | "bills" | "history">("positions");
+  const [tab, setTab] = useState<"positions" | "pending" | "orders" | "bills" | "reviews" | "history">("positions");
   const [openHistoryId, setOpenHistoryId] = useState<number | null>(null);
   const pending = state.orders.filter((o) => o.status === "pending");
   const tickerOf = (s: string) => state.tickers.find((t) => t.symbol === s);
   const tabs = [
     { key: "positions" as const, label: `持仓 (${state.positions.length + state.holdings.length})` },
     { key: "pending" as const, label: `挂单 (${pending.length})` },
-    { key: "orders" as const, label: "订单记录" },
+    { key: "orders" as const, label: "订单" },
     { key: "bills" as const, label: "账单" },
-    { key: "history" as const, label: "历史战绩" },
+    { key: "reviews" as const, label: "复盘" },
+    { key: "history" as const, label: "历史" },
   ];
   return (
     <section className="mt-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-2.5 sm:p-3">
@@ -1846,7 +2390,7 @@ function BottomTabs({
             role="tab"
             aria-selected={tab === t.key}
             onClick={() => setTab(t.key)}
-            className="min-h-[36px] flex-1 whitespace-nowrap rounded-full px-2 text-[13px] font-medium transition-all active:scale-[0.96] sm:px-3"
+            className="min-h-[36px] flex-1 whitespace-nowrap rounded-full px-1 text-[13px] font-medium transition-all active:scale-[0.96] sm:px-3"
             style={{
               background: tab === t.key ? ACCENT : "transparent",
               color: tab === t.key ? "#000000" : "var(--dim)",
@@ -2047,6 +2591,8 @@ function BottomTabs({
           </div>
         )}
 
+        {tab === "reviews" && <ReviewSection showToast={showToast} />}
+
         {tab === "history" && (
           <div className="space-y-2">
             {state.history.length === 0 && (
@@ -2149,7 +2695,10 @@ export function App() {
 
   const state = stateQ.data;
   const ticker = state?.tickers.find((t) => t.symbol === symbol);
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["state"] });
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ["state"] });
+    queryClient.invalidateQueries({ queryKey: ["reviews"] });
+  };
 
   const closeMut = useMutation({
     mutationFn: async (id: number) => api.closePosition({ positionId: id }),
@@ -2571,6 +3120,7 @@ export function App() {
               onClosePosition={(p) => setCloseTarget(p)}
               onCancelOrder={(id) => cancelMut.mutate(id)}
               cancellingId={cancelMut.isPending ? (cancelMut.variables ?? null) : null}
+              showToast={showToast}
             />
 
             {/* rules (collapsible, collapsed by default) */}
@@ -2722,7 +3272,7 @@ export function App() {
               当前持仓、挂单、订单和账单将被清空，本金恢复 100,000 USDT。
               本轮成绩（最终净值 {acc ? fmtMoney(acc.totalEquity) : "—"}、总盈亏{" "}
               {acc ? fmtSigned(acc.totalPnl) : "—"}）和整条资产曲线会先归档到「历史战绩」供复盘，
-              新一轮从开户点重新记录，不与旧轮混合。
+              新一轮从开户点重新记录，不与旧轮混合。「复盘」里的交易现场记录保留不清。
             </p>
             <div className="mt-5 flex gap-2">
               <button

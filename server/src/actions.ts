@@ -281,12 +281,18 @@ async function getCandles(
   symbol: Sym,
   interval: string,
   limit: number,
+  // When set, return the `limit` candles ending at this moment (the
+  // candle containing it included) instead of the latest ones. Trade
+  // review snapshots use it so a limit fill or liquidation detected
+  // hours later still stores the scene as of the fill itself.
+  endTimeMs?: number,
 ): Promise<{ candles: Candle[]; source: Source } | null> {
   const bi = BINANCE_INTERVAL[interval] ?? "15m";
   for (const host of ["https://api.binance.com", "https://data-api.binance.vision"]) {
     try {
       const raw = await fetchJson(
-        `${host}/api/v3/klines?symbol=${symbol}USDT&interval=${bi}&limit=${limit}`,
+        `${host}/api/v3/klines?symbol=${symbol}USDT&interval=${bi}&limit=${limit}` +
+          (endTimeMs != null ? `&endTime=${endTimeMs}` : ""),
       );
       if (!Array.isArray(raw) || raw.length === 0) continue;
       const candles = (raw as unknown[][]).map((k) => ({
@@ -304,7 +310,8 @@ async function getCandles(
   }
   try {
     const raw = (await fetchJson(
-      `https://api.bybit.com/v5/market/kline?category=spot&symbol=${symbol}USDT&interval=${BYBIT_INTERVAL[interval] ?? "15"}&limit=${limit}`,
+      `https://api.bybit.com/v5/market/kline?category=spot&symbol=${symbol}USDT&interval=${BYBIT_INTERVAL[interval] ?? "15"}&limit=${limit}` +
+        (endTimeMs != null ? `&end=${endTimeMs}` : ""),
     )) as { result?: { list?: string[][] } };
     const list = raw.result?.list ?? [];
     if (list.length > 0) {
@@ -320,7 +327,10 @@ async function getCandles(
   }
   try {
     const raw = (await fetchJson(
-      `https://www.okx.com/api/v5/market/candles?instId=${symbol}-USDT&bar=${OKX_INTERVAL[interval] ?? "15m"}&limit=${limit}`,
+      `https://www.okx.com/api/v5/market/candles?instId=${symbol}-USDT&bar=${OKX_INTERVAL[interval] ?? "15m"}&limit=${limit}` +
+        // OKX `after` returns candles starting before the timestamp, so
+        // +1 keeps the candle containing endTimeMs itself.
+        (endTimeMs != null ? `&after=${endTimeMs + 1}` : ""),
     )) as { data?: string[][] };
     const list = raw.data ?? [];
     if (list.length > 0) {
@@ -511,6 +521,312 @@ async function insertBill(
   });
 }
 
+// ------------------------------------------------------- trade reviews
+//
+// Precise per-trade journal: a snapshot is captured ONLY when a trade
+// actually fills (futures open / close / liquidation, spot buy / sell) —
+// no operation, no record, nothing stored for idle time. Each event
+// keeps 80 x 15m + 60 x 1h candles with volume ending at the event, plus
+// price, funding rate, total equity and position ratio at that moment,
+// so a later review replays the exact scene instead of re-querying the
+// exchange and hoping history still matches. Snapshot failures never
+// block the trade itself: recording is best-effort around the fill.
+
+type Snapshot = {
+  source: string;
+  capturedMs: number;
+  m15: Candle[];
+  h1: Candle[];
+};
+
+async function captureSnapshot(sym: Sym, atMs: number): Promise<string> {
+  const [m15, h1] = await Promise.all([
+    getCandles(sym, "15m", 80, atMs).catch(() => null),
+    getCandles(sym, "1h", 60, atMs).catch(() => null),
+  ]);
+  const snap: Snapshot = {
+    source: m15?.source ?? h1?.source ?? "none",
+    capturedMs: Date.now(),
+    m15: m15?.candles ?? [],
+    h1: h1?.candles ?? [],
+  };
+  return JSON.stringify(snap);
+}
+
+function parseSnapshot(raw: string | null): Snapshot | null {
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw) as Partial<Snapshot>;
+    const candles = (v: unknown): Candle[] =>
+      Array.isArray(v)
+        ? v.filter(
+            (c): c is Candle =>
+              typeof c === "object" && c !== null &&
+              typeof (c as Candle).t === "number",
+          )
+        : [];
+    return {
+      source: typeof p.source === "string" ? p.source : "none",
+      capturedMs: typeof p.capturedMs === "number" ? p.capturedMs : 0,
+      m15: candles(p.m15),
+      h1: candles(p.h1),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Total equity right now, same formula buildState reports. */
+async function totalEquityNow(ctx: Ctx, market: Market): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const account = await ensureAccount(ctx);
+  const holdingRows = await db.select().from(schema.spotHoldings);
+  let spotValue = 0;
+  for (const h of holdingRows) {
+    const px = market.tickers.get(h.symbol as Sym)?.price ?? h.avgCost;
+    spotValue += money(h.qty * px);
+  }
+  const openPos = await db
+    .select()
+    .from(schema.futuresPositions)
+    .where(eq(schema.futuresPositions.status, "open"));
+  let posValue = 0;
+  for (const p of openPos) {
+    const px = market.tickers.get(p.symbol as Sym)?.price ?? p.entryPrice;
+    posValue += Math.max(0, effMargin(p) + upnlAt(p, px));
+  }
+  const pendingRows = await db
+    .select()
+    .from(schema.orders)
+    .where(eq(schema.orders.status, "pending"));
+  let frozen = 0;
+  for (const o of pendingRows) {
+    if (o.market === "spot" && o.side === "buy") {
+      frozen += o.qty * (o.limitPrice ?? 0) + o.fee;
+    } else if (o.market === "spot" && o.side === "sell") {
+      const px = market.tickers.get(o.symbol as Sym)?.price ?? o.limitPrice ?? 0;
+      frozen += o.qty * px;
+    } else if (o.market === "futures") {
+      frozen += (o.margin ?? 0) + o.fee;
+    }
+  }
+  return money(account.cash + spotValue + money(posValue) + money(frozen));
+}
+
+const ratioPct = (amount: number, equity: number): number | null =>
+  equity > 0 ? roundTo((amount / equity) * 100, 2) : null;
+
+async function safely(label: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+  } catch (e) {
+    console.error(`trade review ${label} failed`, e);
+  }
+}
+
+type ReviewOpenFields = {
+  kind: "futures" | "spot";
+  symbol: Sym;
+  side: "buy" | "sell" | "long" | "short";
+  leverage: number | null;
+  qty: number;
+  margin: number | null;
+  positionId: number | null;
+  status: "open" | "filled";
+  openMs: number;
+  openPrice: number;
+  openRefPrice: number;
+  /** Margin (futures) or trade amount (spot), for the position ratio. */
+  ratioAmount: number;
+  equity?: number;
+  reason: string;
+  grossPnl?: number | null;
+  netPnl?: number | null;
+};
+
+async function recordReviewOpen(
+  ctx: Ctx,
+  market: Market,
+  f: ReviewOpenFields,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const equity = f.equity ?? (await totalEquityNow(ctx, market));
+  const snapshot = await captureSnapshot(f.symbol, f.openMs);
+  const seedUpnl =
+    f.kind === "futures"
+      ? money(
+          dirSign(f.side === "short" ? "short" : "long") *
+            (f.openRefPrice - f.openPrice) *
+            f.qty,
+        )
+      : null;
+  const now = Date.now();
+  await db.insert(schema.tradeReviews).values({
+    kind: f.kind,
+    symbol: f.symbol,
+    side: f.side,
+    leverage: f.leverage,
+    qty: f.qty,
+    margin: f.margin,
+    positionId: f.positionId,
+    status: f.status,
+    openMs: f.openMs,
+    openPrice: f.openPrice,
+    openRefPrice: f.openRefPrice,
+    openFundingRate: market.funding.get(f.symbol) ?? DEFAULT_FUNDING_RATE,
+    openEquity: equity,
+    openPositionRatio: ratioPct(f.ratioAmount, equity),
+    openSnapshot: snapshot,
+    maxUpnl: seedUpnl,
+    maxUpnlMs: seedUpnl != null ? f.openMs : null,
+    maxUpnlPrice: seedUpnl != null ? f.openRefPrice : null,
+    minUpnl: seedUpnl,
+    minUpnlMs: seedUpnl != null ? f.openMs : null,
+    minUpnlPrice: seedUpnl != null ? f.openRefPrice : null,
+    grossPnl: f.grossPnl ?? null,
+    fundingTotal: 0,
+    netPnl: f.netPnl ?? null,
+    openReason: f.reason,
+    reviewNote: "",
+    createdMs: now,
+    updatedMs: now,
+  });
+}
+
+type ReviewCloseFields = {
+  status: "closed" | "liquidated";
+  closeMs: number;
+  closePrice: number;
+  closeRefPrice: number;
+  equity?: number;
+  grossPnl: number;
+  netPnl: number;
+};
+
+async function recordReviewClose(
+  ctx: Ctx,
+  market: Market,
+  pos: Pos,
+  f: ReviewCloseFields,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const sym = pos.symbol as Sym;
+  const equity = f.equity ?? (await totalEquityNow(ctx, market));
+  const snapshot = await captureSnapshot(sym, f.closeMs);
+  const closeFields = {
+    status: f.status,
+    closeMs: f.closeMs,
+    closePrice: f.closePrice,
+    closeRefPrice: f.closeRefPrice,
+    closeFundingRate: market.funding.get(sym) ?? DEFAULT_FUNDING_RATE,
+    closeEquity: equity,
+    closePositionRatio: ratioPct(pos.margin, equity),
+    closeSnapshot: snapshot,
+    grossPnl: f.grossPnl,
+    fundingTotal: money(pos.fundingPaid),
+    netPnl: f.netPnl,
+    updatedMs: Date.now(),
+  };
+  const rows = await db
+    .select()
+    .from(schema.tradeReviews)
+    .where(eq(schema.tradeReviews.positionId, pos.id))
+    .orderBy(desc(schema.tradeReviews.id));
+  const existing = rows[0];
+  if (existing) {
+    if (existing.closeMs != null) return; // already recorded
+    await db
+      .update(schema.tradeReviews)
+      .set(closeFields)
+      .where(eq(schema.tradeReviews.id, existing.id));
+    return;
+  }
+  // Position opened before reviews existed: still keep the close scene,
+  // with the open side filled from the position row and no open snapshot.
+  const finalUpnl = upnlAt(pos, f.closeRefPrice);
+  const now = Date.now();
+  await db.insert(schema.tradeReviews).values({
+    kind: "futures",
+    symbol: sym,
+    side: pos.side,
+    leverage: pos.leverage,
+    qty: pos.qty,
+    margin: pos.margin,
+    positionId: pos.id,
+    openMs: pos.openedMs,
+    openPrice: pos.entryPrice,
+    openRefPrice: pos.refEntryPrice,
+    openFundingRate: null,
+    openEquity: null,
+    openPositionRatio: null,
+    openSnapshot: null,
+    maxUpnl: finalUpnl,
+    maxUpnlMs: f.closeMs,
+    maxUpnlPrice: f.closeRefPrice,
+    minUpnl: finalUpnl,
+    minUpnlMs: f.closeMs,
+    minUpnlPrice: f.closeRefPrice,
+    openReason: "",
+    reviewNote: "",
+    createdMs: now,
+    ...closeFields,
+  });
+}
+
+/**
+ * Folds observed prices into the position's best/worst unrealized PnL.
+ * Called from settlement with the 1m candles it already fetched (each
+ * candle contributes its favorable and adverse extreme), and once more
+ * with the final price at close/liquidation.
+ */
+async function updateExcursion(
+  ctx: Ctx,
+  pos: Pos,
+  points: { t: number; price: number }[],
+): Promise<void> {
+  if (points.length === 0) return;
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.tradeReviews)
+    .where(eq(schema.tradeReviews.positionId, pos.id))
+    .orderBy(desc(schema.tradeReviews.id));
+  const review = rows[0];
+  if (!review || review.closeMs != null) return;
+  let { maxUpnl, maxUpnlMs, maxUpnlPrice, minUpnl, minUpnlMs, minUpnlPrice } =
+    review;
+  let changed = false;
+  for (const pt of points) {
+    if (pt.t < pos.openedMs - 60000 || !(pt.price > 0)) continue;
+    const u = upnlAt(pos, pt.price);
+    if (maxUpnl == null || u > maxUpnl) {
+      maxUpnl = u; maxUpnlMs = pt.t; maxUpnlPrice = pt.price; changed = true;
+    }
+    if (minUpnl == null || u < minUpnl) {
+      minUpnl = u; minUpnlMs = pt.t; minUpnlPrice = pt.price; changed = true;
+    }
+  }
+  if (!changed) return;
+  await db
+    .update(schema.tradeReviews)
+    .set({
+      maxUpnl, maxUpnlMs, maxUpnlPrice,
+      minUpnl, minUpnlMs, minUpnlPrice,
+      updatedMs: Date.now(),
+    })
+    .where(eq(schema.tradeReviews.id, review.id));
+}
+
+function excursionPoints(pos: Pos, candles: Candle[]): { t: number; price: number }[] {
+  const pts: { t: number; price: number }[] = [];
+  for (const cd of candles) {
+    if (cd.t + 60000 <= pos.openedMs) continue;
+    pts.push({ t: cd.t, price: pos.side === "long" ? cd.h : cd.l });
+    pts.push({ t: cd.t, price: pos.side === "long" ? cd.l : cd.h });
+  }
+  return pts;
+}
+
 // -------------------------------------------------------- settlement engine
 
 type SettleResult = { fills: number; liquidations: number; fundingEvents: number };
@@ -521,6 +837,13 @@ async function liquidatePosition(
   pos: Pos,
   settlePrice: number,
   whenMs: number,
+  market: Market,
+  // 1m extremes up to the liquidation, folded into the review's
+  // max/min unrealized PnL. Without them a position that ran up and
+  // then crashed between two settlement runs (or filled and liquidated
+  // while the user was away) would report only the seed and the
+  // liquidation point, losing the best excursion entirely.
+  excursion: { t: number; price: number }[] = [],
 ): Promise<void> {
   const db = ctx.db<typeof schema>();
   const dir = dirSign(pos.side);
@@ -578,6 +901,20 @@ async function liquidatePosition(
     net: grossRef,
   });
   pos.status = "liquidated";
+  await safely("liquidation", async () => {
+    await updateExcursion(ctx, pos, [
+      ...excursion,
+      { t: whenMs, price: settlePrice },
+    ]);
+    await recordReviewClose(ctx, market, pos, {
+      status: "liquidated",
+      closeMs: whenMs,
+      closePrice: settlePrice,
+      closeRefPrice: settlePrice,
+      grossPnl: grossRef,
+      netPnl,
+    });
+  });
 }
 
 async function fillLimitOrder(
@@ -585,12 +922,16 @@ async function fillLimitOrder(
   account: Account,
   order: Ord,
   fillCandleT: number,
+  market: Market,
 ): Promise<Pos | null> {
   const db = ctx.db<typeof schema>();
   const sym = order.symbol as Sym;
   const limit = order.limitPrice ?? 0;
   const filledMs = fillCandleT + 60000;
   let created: Pos | null = null;
+  // Review snapshot runs after the order row flips to filled, so the
+  // equity it records no longer counts this order's frozen funds.
+  let review: (() => Promise<void>) | null = null;
 
   if (order.market === "spot" && order.side === "buy") {
     // Cash (cost + fee) was frozen at placement; just deliver the coins.
@@ -607,6 +948,15 @@ async function fillLimitOrder(
       funding: 0,
       net: money(-order.fee),
     });
+    const fee = order.fee;
+    review = () =>
+      recordReviewOpen(ctx, market, {
+        kind: "spot", symbol: sym, side: "buy", leverage: null,
+        qty: order.qty, margin: null, positionId: null, status: "filled",
+        openMs: filledMs, openPrice: limit, openRefPrice: limit,
+        ratioAmount: money(order.qty * limit),
+        reason: order.openReason, grossPnl: 0, netPnl: money(-fee),
+      });
   } else if (order.market === "spot" && order.side === "sell") {
     // Coins were frozen out of the holding at placement.
     const proceeds = money(order.qty * limit);
@@ -628,6 +978,15 @@ async function fillLimitOrder(
       funding: 0,
       net: money(gross - fee),
     });
+    review = () =>
+      recordReviewOpen(ctx, market, {
+        kind: "spot", symbol: sym, side: "sell", leverage: null,
+        qty: order.qty, margin: null, positionId: null, status: "filled",
+        openMs: filledMs, openPrice: limit, openRefPrice: limit,
+        ratioAmount: proceeds,
+        reason: order.openReason, grossPnl: gross,
+        netPnl: money(gross - fee),
+      });
   } else if (order.market === "futures") {
     // Margin + estimated fee were frozen at placement.
     const margin = order.margin ?? 0;
@@ -674,6 +1033,17 @@ async function fillLimitOrder(
       funding: 0,
       net: money(-openFee),
     });
+    if (created) {
+      const posId = created.id;
+      review = () =>
+        recordReviewOpen(ctx, market, {
+          kind: "futures", symbol: sym,
+          side: order.side === "long" ? "long" : "short",
+          leverage: lev, qty, margin, positionId: posId, status: "open",
+          openMs: filledMs, openPrice: limit, openRefPrice: limit,
+          ratioAmount: margin, reason: order.openReason,
+        });
+    }
   }
 
   order.status = "filled";
@@ -693,6 +1063,7 @@ async function fillLimitOrder(
       positionId: order.positionId,
     })
     .where(eq(schema.orders.id, order.id));
+  if (review) await safely("limit fill", review);
   return created;
 }
 
@@ -789,7 +1160,7 @@ async function runSettlement(
           : cd.h >= (order.limitPrice ?? -Infinity)),
     );
     if (!hit) continue;
-    const created = await fillLimitOrder(ctx, account, order, hit.t);
+    const created = await fillLimitOrder(ctx, account, order, hit.t, market);
     result.fills += 1;
     if (created) newPositions.push(created);
   }
@@ -814,16 +1185,35 @@ async function runSettlement(
         (pos.side === "long" ? cd.l <= liq : cd.h >= liq),
     );
     if (hit) {
-      await liquidatePosition(ctx, account, pos, liq, hit.t + 60000);
+      await liquidatePosition(
+        ctx, account, pos, liq, hit.t + 60000, market,
+        excursionPoints(pos, candles.filter((cd) => cd.t <= hit.t)),
+      );
       result.liquidations += 1;
       continue;
     }
     // Funding may have eaten the margin without a price touch.
     const ticker = market.tickers.get(pos.symbol as Sym);
     if (ticker && equityAt(pos, ticker.price) <= money(pos.qty * ticker.price * MAINT_RATE)) {
-      await liquidatePosition(ctx, account, pos, ticker.price, now);
+      await liquidatePosition(
+        ctx, account, pos, ticker.price, now, market,
+        excursionPoints(pos, candles),
+      );
       result.liquidations += 1;
     }
+  }
+
+  // ---- review excursion: fold this run's 1m extremes into each open
+  // position's best/worst unrealized PnL for later 复盘.
+  for (const pos of positions) {
+    if (pos.status !== "open") continue;
+    await safely("excursion", () =>
+      updateExcursion(
+        ctx,
+        pos,
+        excursionPoints(pos, candlesBySymbol.get(pos.symbol) ?? []),
+      ),
+    );
   }
 
   // ---- funding backfill for positions filled retroactively in this run:
@@ -1278,6 +1668,7 @@ export const Actions = {
       amountUsdt: z.number().positive().max(100_000_000).optional(),
       qty: z.number().positive().max(1_000_000_000).optional(),
       limitPrice: z.number().positive().max(10_000_000).optional(),
+      reason: z.string().trim().max(2000).optional(),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<OkOut> {
@@ -1313,7 +1704,8 @@ export const Actions = {
           limitPrice: null, refPrice: ref, qty, amountUsdt: cost,
           leverage: null, margin: null, status: "filled", fillPrice: exec,
           fee, slippageCost: slippage, grossPnl: 0, fundingTotal: 0,
-          netPnl: money(-fee - slippage), positionId: null, note: "",
+          netPnl: money(-fee - slippage), positionId: null,
+          openReason: args.reason ?? "", note: "",
           createdMs: now, filledMs: now,
         });
         await insertBill(ctx, {
@@ -1321,7 +1713,17 @@ export const Actions = {
           description: `${sym} 现货市价买入 ${qty} @ ${exec}`,
           grossPnl: 0, fee, slippage, funding: 0, net: money(-fee - slippage),
         });
-        await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+        const stBuy = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+        await safely("spot buy", () =>
+          recordReviewOpen(ctx, market, {
+            kind: "spot", symbol: sym, side: "buy", leverage: null,
+            qty, margin: null, positionId: null, status: "filled",
+            openMs: now, openPrice: exec, openRefPrice: ref,
+            ratioAmount: cost, equity: stBuy.account.totalEquity,
+            reason: args.reason ?? "", grossPnl: 0,
+            netPnl: money(-fee - slippage),
+          }),
+        );
         ctx.invalidateQueries();
         return { ok: true, message: `买入成交：${qty} ${sym} @ ${exec}` };
       }
@@ -1350,7 +1752,8 @@ export const Actions = {
           limitPrice: limit, refPrice: ref, qty, amountUsdt: cost,
           leverage: null, margin: null, status: "pending", fillPrice: null,
           fee, slippageCost: 0, grossPnl: null, fundingTotal: 0,
-          netPnl: null, positionId: null, note: "挂单冻结金额",
+          netPnl: null, positionId: null,
+          openReason: args.reason ?? "", note: "挂单冻结金额",
           createdMs: now, filledMs: null,
         });
         ctx.invalidateQueries();
@@ -1386,7 +1789,8 @@ export const Actions = {
           limitPrice: null, refPrice: ref, qty: sellQty, amountUsdt: proceeds,
           leverage: null, margin: null, status: "filled", fillPrice: exec,
           fee, slippageCost: slippage, grossPnl: gross, fundingTotal: 0,
-          netPnl: net, positionId: null, note: "",
+          netPnl: net, positionId: null,
+          openReason: args.reason ?? "", note: "",
           createdMs: now, filledMs: now,
         });
         await insertBill(ctx, {
@@ -1394,7 +1798,16 @@ export const Actions = {
           description: `${sym} 现货市价卖出 ${sellQty} @ ${exec}`,
           grossPnl: gross, fee, slippage, funding: 0, net,
         });
-        await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+        const stSell = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+        await safely("spot sell", () =>
+          recordReviewOpen(ctx, market, {
+            kind: "spot", symbol: sym, side: "sell", leverage: null,
+            qty: sellQty, margin: null, positionId: null, status: "filled",
+            openMs: now, openPrice: exec, openRefPrice: ref,
+            ratioAmount: proceeds, equity: stSell.account.totalEquity,
+            reason: args.reason ?? "", grossPnl: gross, netPnl: net,
+          }),
+        );
         ctx.invalidateQueries();
         return { ok: true, message: `卖出成交：${sellQty} ${sym} @ ${exec}` };
       }
@@ -1413,7 +1826,8 @@ export const Actions = {
         amountUsdt: money(sellQty * limit),
         leverage: null, margin: null, status: "pending", fillPrice: null,
         fee: 0, slippageCost: 0, grossPnl: null, fundingTotal: 0,
-        netPnl: null, positionId: null, note: "挂单冻结持仓",
+        netPnl: null, positionId: null,
+        openReason: args.reason ?? "", note: "挂单冻结持仓",
         createdMs: now, filledMs: null,
       });
       ctx.invalidateQueries();
@@ -1431,6 +1845,7 @@ export const Actions = {
       margin: z.number().positive().max(100_000_000),
       leverage: z.number().int().min(1).max(20),
       limitPrice: z.number().positive().max(10_000_000).optional(),
+      reason: z.string().trim().max(2000).optional(),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<OkOut> {
@@ -1479,6 +1894,7 @@ export const Actions = {
           leverage: lev, margin, status: "filled", fillPrice: exec,
           fee: openFee, slippageCost: slippage, grossPnl: 0, fundingTotal: 0,
           netPnl: money(-openFee - slippage), positionId: pos?.id ?? null,
+          openReason: args.reason ?? "",
           note: "开仓", createdMs: now, filledMs: now,
         });
         await insertBill(ctx, {
@@ -1487,7 +1903,19 @@ export const Actions = {
           grossPnl: 0, fee: openFee, slippage, funding: 0,
           net: money(-openFee - slippage),
         });
-        await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+        const stOpen = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+        if (pos) {
+          await safely("futures open", () =>
+            recordReviewOpen(ctx, market, {
+              kind: "futures", symbol: sym, side: args.side,
+              leverage: lev, qty, margin, positionId: pos.id,
+              status: "open", openMs: now, openPrice: exec,
+              openRefPrice: ref, ratioAmount: margin,
+              equity: stOpen.account.totalEquity,
+              reason: args.reason ?? "",
+            }),
+          );
+        }
         ctx.invalidateQueries();
         return {
           ok: true,
@@ -1517,7 +1945,8 @@ export const Actions = {
         amountUsdt: money(estQty * limit),
         leverage: lev, margin, status: "pending", fillPrice: null,
         fee: estFee, slippageCost: 0, grossPnl: null, fundingTotal: 0,
-        netPnl: null, positionId: null, note: "挂单冻结保证金",
+        netPnl: null, positionId: null,
+        openReason: args.reason ?? "", note: "挂单冻结保证金",
         createdMs: now, filledMs: null,
       });
       ctx.invalidateQueries();
@@ -1592,7 +2021,19 @@ export const Actions = {
         slippage: closeSlippage,
         funding: 0, net: money(grossRef - closeFee - closeSlippage),
       });
-      await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+      const stClose = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
+      await safely("futures close", async () => {
+        await updateExcursion(ctx, pos, [{ t: now, price: ref }]);
+        await recordReviewClose(ctx, market, pos, {
+          status: "closed",
+          closeMs: now,
+          closePrice: exec,
+          closeRefPrice: ref,
+          equity: stClose.account.totalEquity,
+          grossPnl: grossRef,
+          netPnl,
+        });
+      });
       ctx.invalidateQueries();
       return {
         ok: true,
@@ -1640,7 +2081,7 @@ export const Actions = {
 
   resetAccount: defineAction({
     description:
-      "重置模拟账户：把本轮成绩与整条资产曲线归档进历史战绩，然后清仓清账、恢复 100,000 USDT 本金，新一轮独立记账。",
+      "重置模拟账户：把本轮成绩与整条资产曲线归档进历史战绩，然后清仓清账、恢复 100,000 USDT 本金，新一轮独立记账。交易复盘记录保留不清。",
     request: z.object({}),
     response: okResponse,
     async handler(ctx): Promise<OkOut> {
@@ -1683,6 +2124,14 @@ export const Actions = {
       await db.delete(schema.futuresPositions);
       await db.delete(schema.spotHoldings);
       await db.delete(schema.bills);
+      // Reviews survive the reset, but a review whose position was still
+      // open must not stay "open" （持仓中） forever — its position row is
+      // gone and nothing will ever close it. Mark it reset-closed at
+      // this moment; open snapshot and excursion extremes stay intact.
+      await db
+        .update(schema.tradeReviews)
+        .set({ status: "reset", closeMs: now, updatedMs: now })
+        .where(eq(schema.tradeReviews.status, "open"));
       await db
         .update(schema.accountState)
         .set({
@@ -1696,6 +2145,174 @@ export const Actions = {
         .where(eq(schema.accountState.id, 1));
       ctx.invalidateQueries();
       return { ok: true, message: "已重置：本轮成绩已存入历史战绩，本金恢复 100,000 USDT" };
+    },
+  }),
+
+  getReviews: defineAction({
+    description:
+      "交易复盘列表：每笔已成交交易一条记录（开仓/平仓价格、净盈亏、最大浮盈浮亏、是否有开仓理由与复盘笔记），不含 K 线快照本体。",
+    request: z.object({}),
+    response: z.object({
+      reviews: z.array(
+        z.object({
+          id: z.number(), kind: z.string(), symbol: z.string(),
+          side: z.string(), leverage: z.number().nullable(),
+          qty: z.number(), margin: z.number().nullable(),
+          status: z.string(), openMs: z.number(), openPrice: z.number(),
+          closeMs: z.number().nullable(), closePrice: z.number().nullable(),
+          maxUpnl: z.number().nullable(), minUpnl: z.number().nullable(),
+          netPnl: z.number().nullable(),
+          hasReason: z.boolean(), hasNote: z.boolean(),
+          priceDec: z.number(), qtyDec: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.tradeReviews)
+        .orderBy(desc(schema.tradeReviews.id))
+        // List rows carry no snapshot body, so a generous cap keeps the
+        // whole journal reachable instead of silently dropping the
+        // oldest trades past 200.
+        .limit(1000);
+      return {
+        reviews: rows.map((r) => ({
+          id: r.id, kind: r.kind, symbol: r.symbol, side: r.side,
+          leverage: r.leverage, qty: r.qty, margin: r.margin,
+          status: r.status, openMs: r.openMs, openPrice: r.openPrice,
+          closeMs: r.closeMs, closePrice: r.closePrice,
+          maxUpnl: r.maxUpnl, minUpnl: r.minUpnl, netPnl: r.netPnl,
+          hasReason: r.openReason.trim().length > 0,
+          hasNote: r.reviewNote.trim().length > 0,
+          priceDec: isSym(r.symbol) ? PRECISION[r.symbol].priceDec : 2,
+          qtyDec: isSym(r.symbol) ? PRECISION[r.symbol].qtyDec : 4,
+        })),
+      };
+    },
+  }),
+
+  getReviewDetail: defineAction({
+    description:
+      "单笔交易复盘详情：开仓与平仓各自的现场快照（15 分钟 K 线 80 根 + 1 小时 K 线 60 根带成交量）、当时价格、资金费率、净值、仓位占比、最大浮盈浮亏、开仓理由与复盘笔记。",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      review: z.object({
+        id: z.number(), kind: z.string(), symbol: z.string(),
+        side: z.string(), leverage: z.number().nullable(),
+        qty: z.number(), margin: z.number().nullable(),
+        status: z.string(),
+        openMs: z.number(), openPrice: z.number(),
+        openRefPrice: z.number().nullable(),
+        openFundingRate: z.number().nullable(),
+        openEquity: z.number().nullable(),
+        openPositionRatio: z.number().nullable(),
+        openSnapshot: z
+          .object({
+            source: z.string(), capturedMs: z.number(),
+            m15: z.array(z.object({
+              t: z.number(), o: z.number(), h: z.number(),
+              l: z.number(), c: z.number(), v: z.number(),
+            })),
+            h1: z.array(z.object({
+              t: z.number(), o: z.number(), h: z.number(),
+              l: z.number(), c: z.number(), v: z.number(),
+            })),
+          })
+          .nullable(),
+        closeMs: z.number().nullable(), closePrice: z.number().nullable(),
+        closeRefPrice: z.number().nullable(),
+        closeFundingRate: z.number().nullable(),
+        closeEquity: z.number().nullable(),
+        closePositionRatio: z.number().nullable(),
+        closeSnapshot: z
+          .object({
+            source: z.string(), capturedMs: z.number(),
+            m15: z.array(z.object({
+              t: z.number(), o: z.number(), h: z.number(),
+              l: z.number(), c: z.number(), v: z.number(),
+            })),
+            h1: z.array(z.object({
+              t: z.number(), o: z.number(), h: z.number(),
+              l: z.number(), c: z.number(), v: z.number(),
+            })),
+          })
+          .nullable(),
+        maxUpnl: z.number().nullable(), maxUpnlMs: z.number().nullable(),
+        maxUpnlPrice: z.number().nullable(),
+        minUpnl: z.number().nullable(), minUpnlMs: z.number().nullable(),
+        minUpnlPrice: z.number().nullable(),
+        grossPnl: z.number().nullable(), fundingTotal: z.number(),
+        netPnl: z.number().nullable(),
+        openReason: z.string(), reviewNote: z.string(),
+        priceDec: z.number(), qtyDec: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.tradeReviews)
+        .where(eq(schema.tradeReviews.id, args.id));
+      const r = rows[0];
+      if (!r) throw new Error("复盘记录不存在");
+      return {
+        review: {
+          id: r.id, kind: r.kind, symbol: r.symbol, side: r.side,
+          leverage: r.leverage, qty: r.qty, margin: r.margin,
+          status: r.status,
+          openMs: r.openMs, openPrice: r.openPrice,
+          openRefPrice: r.openRefPrice,
+          openFundingRate: r.openFundingRate,
+          openEquity: r.openEquity,
+          openPositionRatio: r.openPositionRatio,
+          openSnapshot: parseSnapshot(r.openSnapshot),
+          closeMs: r.closeMs, closePrice: r.closePrice,
+          closeRefPrice: r.closeRefPrice,
+          closeFundingRate: r.closeFundingRate,
+          closeEquity: r.closeEquity,
+          closePositionRatio: r.closePositionRatio,
+          closeSnapshot: parseSnapshot(r.closeSnapshot),
+          maxUpnl: r.maxUpnl, maxUpnlMs: r.maxUpnlMs,
+          maxUpnlPrice: r.maxUpnlPrice,
+          minUpnl: r.minUpnl, minUpnlMs: r.minUpnlMs,
+          minUpnlPrice: r.minUpnlPrice,
+          grossPnl: r.grossPnl, fundingTotal: r.fundingTotal,
+          netPnl: r.netPnl,
+          openReason: r.openReason, reviewNote: r.reviewNote,
+          priceDec: isSym(r.symbol) ? PRECISION[r.symbol].priceDec : 2,
+          qtyDec: isSym(r.symbol) ? PRECISION[r.symbol].qtyDec : 4,
+        },
+      };
+    },
+  }),
+
+  updateReview: defineAction({
+    description: "保存一笔复盘的开仓理由与复盘笔记。",
+    request: z.object({
+      id: z.number().int().positive(),
+      openReason: z.string().trim().max(2000),
+      reviewNote: z.string().trim().max(5000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.tradeReviews)
+        .where(eq(schema.tradeReviews.id, args.id));
+      if (!rows[0]) throw new Error("复盘记录不存在");
+      await db
+        .update(schema.tradeReviews)
+        .set({
+          openReason: args.openReason,
+          reviewNote: args.reviewNote,
+          updatedMs: Date.now(),
+        })
+        .where(eq(schema.tradeReviews.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true, message: "复盘笔记已保存" };
     },
   }),
 

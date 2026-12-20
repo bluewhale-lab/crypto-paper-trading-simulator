@@ -29,6 +29,13 @@
       "when": 1797473811780,
       "tag": "0004_add_trade_reviews_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797760201976,
+      "tag": "0005_add_trade_timeline_candles_and_snapshot_indicators",
+      "breakpoints": true
     }
   ]
 }

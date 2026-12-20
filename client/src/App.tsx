@@ -1815,7 +1815,7 @@ function RulesSection() {
               <li><strong className="text-[var(--text)]">爆仓判定</strong>：逐仓模式，维持保证金率 0.5%。每次刷新用最新 1 分钟 K 线的高低价判定（多头看最低价、空头看最高价是否触及动态爆仓价），触发后按爆仓价结算并锁定仓位；爆仓价随保证金被手续费、资金费侵蚀而动态变化，持仓面板实时展示。单仓最大亏损为该仓保证金，不倒欠、不影响其他仓位。</li>
               <li><strong className="text-[var(--text)]">资金费率</strong>：每 8 小时结算一次，对齐 UTC 00:00 / 08:00 / 16:00（北京时间 08:00 / 16:00 / 24:00），费率取币安合约的真实当前费率（取不到时按 0.01%）；费率为正时多头支付、空头收取，为负时反之，金额 = 持仓名义价值 × 费率，从该仓保证金中扣加，每次结算生成账单。离线期间错过的结算会在下次刷新时补结。</li>
               <li><strong className="text-[var(--text)]">账单</strong>：每笔完成的交易都分列毛盈亏、手续费、滑点成本、资金费、净盈亏五项，可在「账单」页签逐笔核对。价格按币安该交易对精度、金额保留 2 位小数，全局一致。</li>
-              <li><strong className="text-[var(--text)]">交易复盘</strong>：只在成交时记录——每笔开仓、平仓（含爆仓与现货成交）自动留存当时现场：15 分钟 K 线 80 根 + 1 小时 K 线 60 根带成交量，以及当时价格、资金费率、净值、仓位占比；持仓期间跟踪最大浮盈 / 浮亏。下单时可填开仓理由，事后在「复盘」页签点开一笔看 K 线图上的开仓 / 平仓点并补复盘笔记。无操作不记录，国际新闻不存、复盘时按时间上网对照；重置账户不清复盘记录，重置时还开着的仓位在复盘里标为「重置清仓」。</li>
+              <li><strong className="text-[var(--text)]">交易复盘</strong>：每笔交易前后完整波动都留存——开仓前 24 小时 1 分钟线（成交时从交易所历史补齐）、持仓全程每分钟 OHLCV + 未平仓量 + 资金费率 + 浮盈（每次刷新与每小时结算追加）、平仓后 4 小时 15 分钟线（随时间补全，看是否卖早）；开仓 / 平仓快照另存 32 根 15 分钟 K 线 + RSI14 + MACD + 成交量量比 + 未平仓量 + 资金费率，以及当时价格、净值、仓位占比。分钟线保留 90 天，之后降级为 15 分钟线永久存，不删记录。复盘页点开一笔默认看完整时间轴，可分段切 1 分钟细看、点按任意一根看该分钟详情。下单时可填开仓理由，事后补复盘笔记。无操作不记录，国际新闻不存、复盘时按时间上网对照；重置账户不清复盘记录，重置时还开着的仓位在复盘里标为「重置清仓」。</li>
               <li><strong className="text-[var(--text)]">资产曲线</strong>：全生命周期一条曲线，自开户起连续记录——成交时必记、总资产变动超过 0.1% 时记、每小时保底记一次，记录点持久保存不删除（点多时只对画面降采样）。默认显示开户至今全貌，切「细看」可左右滑动回看全部历史，点按看某时刻资产与变化；重置账户时整条曲线归档到「历史战绩」，新一轮独立记录。</li>
             </ul>
           </div>
@@ -1827,11 +1827,13 @@ function RulesSection() {
 
 // ------------------------------------------------------------ trade reviews
 //
-// One record per filled trade, captured at the fill itself: open and
-// close scenes (80 x 15m + 60 x 1h candles with volume), price, funding
-// rate, equity, position ratio, best/worst unrealized PnL while held,
-// plus the trader's own open reason and review note. Nothing is stored
-// when nothing trades.
+// One record per filled trade: the full fluctuation timeline around it
+// (24h of 1m before the open, every 1m while held with OI / funding /
+// unrealized PnL, 4h of 15m after the close; 1m degrades to 15m after
+// 90 days), open/close scene snapshots (32 x 15m + RSI14 / MACD /
+// volume ratio / OI / funding), price, equity, position ratio,
+// best/worst unrealized PnL while held, plus the trader's own open
+// reason and review note. Nothing is stored when nothing trades.
 
 type ReviewSummary = ApiResponse<typeof api, "getReviews">["reviews"][number];
 type ReviewDetail = ApiResponse<typeof api, "getReviewDetail">["review"];
@@ -1964,6 +1966,413 @@ function ReviewNotes({
   );
 }
 
+type TimelineCandle =
+  ApiResponse<typeof api, "getReviewTimeline">["candles"][number];
+
+const PHASE_LABEL: Record<string, string> = {
+  pre: "开仓前",
+  hold: "持仓中",
+  post: "平仓后",
+};
+
+function fmtOi(oi: number, symbol: string): string {
+  return `${oi.toLocaleString("en-US", {
+    maximumFractionDigits: oi >= 100 ? 0 : 2,
+  })} ${symbol}`;
+}
+
+function fmtMacd(v: number | null): string {
+  if (v == null) return "—";
+  const dec = Math.abs(v) >= 1 ? 2 : Math.abs(v) >= 0.01 ? 4 : 6;
+  return `${v > 0 ? "+" : ""}${v.toFixed(dec)}`;
+}
+
+/**
+ * Full fluctuation timeline chart: time-scaled candles across the pre /
+ * hold / post phases (shaded bands), open/close markers and cost lines,
+ * volume, and the unrealized-PnL strip for the holding period. Tap any
+ * candle to read that minute's OHLCV, open interest, funding rate and
+ * floating PnL.
+ */
+function TimelineChart({
+  candles,
+  priceDec,
+  symbol,
+  kind,
+  openMs,
+  closeMs,
+  openPrice,
+  closePrice,
+  isLongSide,
+  chartKey,
+}: {
+  candles: TimelineCandle[];
+  priceDec: number;
+  symbol: string;
+  kind: string;
+  openMs: number;
+  closeMs: number | null;
+  openPrice: number;
+  closePrice: number | null;
+  isLongSide: boolean;
+  chartKey: string;
+}) {
+  const [picked, setPicked] = useState<number | null>(null);
+  useEffect(() => {
+    setPicked(null);
+  }, [chartKey]);
+  const W = 720;
+  const hasUpnl = candles.some((c) => c.upnl != null);
+  const H = hasUpnl ? 348 : 300;
+  const VOL_H = 36;
+  const UPNL_H = hasUpnl ? 46 : 0;
+  const plotH = H - VOL_H - UPNL_H - 22;
+  if (candles.length === 0) return null;
+  let min = Infinity;
+  let max = -Infinity;
+  let maxVol = 0;
+  for (const c of candles) {
+    if (c.l < min) min = c.l;
+    if (c.h > max) max = c.h;
+    if (c.v > maxVol) maxVol = c.v;
+  }
+  const pad = (max - min) * 0.1 || max * 0.01 || 1;
+  min -= pad;
+  max += pad;
+  const t0 = candles[0]?.t ?? 0;
+  const lastC = candles[candles.length - 1];
+  const t1 = (lastC?.t ?? t0) + (lastC?.intervalMin ?? 15) * 60000;
+  const x = (t: number) => ((t - t0) / Math.max(1, t1 - t0)) * W;
+  const y = (v: number) => ((max - v) / (max - min)) * plotH + 14;
+  const gridVals = [0.25, 0.5, 0.75].map((f) => min + (max - min) * f);
+
+  // Contiguous phase bands.
+  const bands: { phase: string; from: number; to: number }[] = [];
+  for (const c of candles) {
+    const end = c.t + c.intervalMin * 60000;
+    const lastBand = bands[bands.length - 1];
+    if (lastBand && lastBand.phase === c.phase) lastBand.to = end;
+    else bands.push({ phase: c.phase, from: c.t, to: end });
+  }
+  const bandFill: Record<string, string> = {
+    pre: "rgba(255,255,255,0.03)",
+    hold: "rgba(184,241,53,0.055)",
+    post: "rgba(255,77,126,0.045)",
+  };
+  const bandLabel = (phase: string): string =>
+    kind === "spot"
+      ? phase === "pre"
+        ? "成交前24h"
+        : "成交后4h"
+      : phase === "pre"
+        ? "开仓前24h"
+        : phase === "hold"
+          ? "持仓"
+          : "平仓后4h";
+
+  const upnlPts = candles.filter((c) => c.upnl != null);
+  const upnlTop = plotH + 22;
+  let upnlMin = 0;
+  let upnlMax = 0;
+  for (const c of upnlPts) {
+    if ((c.upnl ?? 0) < upnlMin) upnlMin = c.upnl ?? 0;
+    if ((c.upnl ?? 0) > upnlMax) upnlMax = c.upnl ?? 0;
+  }
+  const uy = (v: number) =>
+    upnlTop +
+    ((upnlMax - v) / Math.max(1, upnlMax - upnlMin)) * (UPNL_H - 8) +
+    4;
+  const upnlLine = upnlPts
+    .map((c) => `${x(c.t + c.intervalMin * 30000).toFixed(1)},${uy(c.upnl ?? 0).toFixed(1)}`)
+    .join(" ");
+  const lastUpnl = upnlPts[upnlPts.length - 1]?.upnl ?? 0;
+
+  const pickedCandle = picked != null ? candles[picked] : undefined;
+  const hiCandle = candles.reduce((a, c) => (c.h > a.h ? c : a), candles[0] as TimelineCandle);
+  const loCandle = candles.reduce((a, c) => (c.l < a.l ? c : a), candles[0] as TimelineCandle);
+
+  return (
+    <div className="min-w-0">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="block h-[260px] w-full max-w-full cursor-pointer sm:h-[320px]"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="完整波动时间轴 K 线图（开仓前、持仓、平仓后分段）"
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+          const t = t0 + ratio * (t1 - t0);
+          let best = 0;
+          let bestDist = Infinity;
+          candles.forEach((c, i) => {
+            const d = Math.abs(c.t + c.intervalMin * 30000 - t);
+            if (d < bestDist) {
+              bestDist = d;
+              best = i;
+            }
+          });
+          setPicked(best);
+        }}
+      >
+        {bands.map((b, i) => (
+          <g key={`band${i}`}>
+            <rect
+              x={x(b.from)} y={0}
+              width={Math.max(0, x(b.to) - x(b.from))} height={H - VOL_H}
+              fill={bandFill[b.phase] ?? "transparent"}
+            />
+            {x(b.to) - x(b.from) > 64 && (
+              <text
+                x={x(b.from) + 6} y={12}
+                fill="#8a8a93" fontSize={10.5}
+              >
+                {bandLabel(b.phase)}
+              </text>
+            )}
+          </g>
+        ))}
+        {gridVals.map((v, i) => (
+          <g key={`g${i}`}>
+            <line x1={0} x2={W} y1={y(v)} y2={y(v)} stroke="rgba(255,255,255,0.05)" strokeWidth={0.7} />
+            <text x={6} y={y(v) - 3} fill="#8a8a93" fontSize={10} className="num">
+              {fmtPrice(v, priceDec)}
+            </text>
+          </g>
+        ))}
+        {candles.map((c, i) => {
+          const cx = x(c.t + c.intervalMin * 30000);
+          const bw = Math.min(
+            14,
+            Math.max(1, ((c.intervalMin * 60000) / Math.max(1, t1 - t0)) * W * 0.65),
+          );
+          const up = c.c >= c.o;
+          const color = up ? UP : DOWN;
+          const volH = maxVol > 0 ? (c.v / maxVol) * (VOL_H - 4) : 0;
+          return (
+            <g key={`${c.phase}-${c.t}`}>
+              <line x1={cx} x2={cx} y1={y(c.h)} y2={y(c.l)} stroke={color} strokeWidth={1} />
+              <rect
+                x={cx - bw / 2}
+                y={y(Math.max(c.o, c.c))}
+                width={bw}
+                height={Math.max(1, Math.abs(y(c.o) - y(c.c)))}
+                fill={color}
+                opacity={picked === i ? 1 : 0.92}
+              />
+              <rect
+                x={cx - bw / 2}
+                y={H - volH}
+                width={bw}
+                height={Math.max(0.5, volH)}
+                fill={color}
+                opacity={0.38}
+              />
+              {picked === i && (
+                <line
+                  x1={cx} x2={cx} y1={0} y2={H - VOL_H}
+                  stroke="rgba(255,255,255,0.45)" strokeWidth={1}
+                  strokeDasharray="3 3"
+                />
+              )}
+            </g>
+          );
+        })}
+        {[
+          { price: openPrice, label: kind === "spot" ? "成交价" : "开仓价", color: isLongSide ? UP : DOWN },
+          ...(closePrice != null
+            ? [{ price: closePrice, label: "平仓价", color: isLongSide ? DOWN : UP }]
+            : []),
+        ].map((cl, i) =>
+          cl.price >= min && cl.price <= max ? (
+            <g key={`cl${i}`}>
+              <line
+                x1={0} x2={W} y1={y(cl.price)} y2={y(cl.price)}
+                stroke={cl.color} strokeWidth={1} strokeDasharray="7 4" opacity={0.85}
+              />
+              <text x={W - 6} y={y(cl.price) - 4} textAnchor="end" fill={cl.color} fontSize={10.5} className="num">
+                {`${cl.label} ${fmtPrice(cl.price, priceDec)}`}
+              </text>
+            </g>
+          ) : null,
+        )}
+        {[
+          { t: openMs, label: kind === "spot" ? "成交" : "开仓", color: isLongSide ? UP : DOWN },
+          ...(closeMs != null
+            ? [{ t: closeMs, label: "平仓", color: isLongSide ? DOWN : UP }]
+            : []),
+        ].map((m, i) =>
+          m.t >= t0 && m.t <= t1 ? (
+            <g key={`mk${i}`}>
+              <line
+                x1={x(m.t)} x2={x(m.t)} y1={14} y2={H - VOL_H}
+                stroke={m.color} strokeWidth={1.2} opacity={0.9}
+              />
+              <circle cx={x(m.t)} cy={22} r={9} fill={m.color} stroke="#000000" strokeWidth={1.2} />
+              <text x={x(m.t)} y={25.5} textAnchor="middle" fill="#000000" fontSize={9} fontWeight={700}>
+                {m.label.slice(0, 1)}
+              </text>
+            </g>
+          ) : null,
+        )}
+        {hasUpnl && (
+          <g>
+            <line
+              x1={0} x2={W} y1={uy(0)} y2={uy(0)}
+              stroke="rgba(255,255,255,0.18)" strokeWidth={0.8}
+              strokeDasharray="4 4"
+            />
+            <polyline
+              points={upnlLine} fill="none"
+              stroke={lastUpnl >= 0 ? UP : DOWN} strokeWidth={1.6}
+            />
+            <text x={6} y={upnlTop + 11} fill="#8a8a93" fontSize={10}>
+              持仓浮盈
+            </text>
+            <text x={W - 6} y={upnlTop + 11} textAnchor="end" fill="#8a8a93" fontSize={10} className="num">
+              {`最高 ${fmtSigned(upnlMax)} · 最低 ${fmtSigned(upnlMin)}`}
+            </text>
+          </g>
+        )}
+      </svg>
+      {pickedCandle ? (
+        <p className="num mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+          <span className="text-[var(--text)]">
+            {fmtDateTime(pickedCandle.t)}
+          </span>
+          {` · ${PHASE_LABEL[pickedCandle.phase] ?? pickedCandle.phase} · ${pickedCandle.intervalMin}分钟线`}
+          {` · 开 ${fmtPrice(pickedCandle.o, priceDec)} 高 ${fmtPrice(pickedCandle.h, priceDec)} 低 ${fmtPrice(pickedCandle.l, priceDec)} 收 ${fmtPrice(pickedCandle.c, priceDec)}`}
+          {` · 量 ${fmtQty(pickedCandle.v, 2)}`}
+          {pickedCandle.oi != null && ` · 未平仓量 ${fmtOi(pickedCandle.oi, symbol)}`}
+          {pickedCandle.fundingRate != null &&
+            ` · 资金费率 ${fmtFundingRate(pickedCandle.fundingRate)}`}
+          {pickedCandle.upnl != null && (
+            <span style={{ color: pnlColor(pickedCandle.upnl) }}>
+              {` · 浮盈 ${fmtSigned(pickedCandle.upnl)}`}
+            </span>
+          )}
+        </p>
+      ) : (
+        <p className="num mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+          {`${fmtDateTime(t0)} → ${fmtDateTime(t1)} · ${candles.length} 根 · 最高 ${fmtPrice(hiCandle.h, priceDec)}（${fmtDateTime(hiCandle.t)}）· 最低 ${fmtPrice(loCandle.l, priceDec)}（${fmtDateTime(loCandle.t)}）· 点按任意一根看该分钟详情`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+type TimelineView = "all15" | "pre1" | "hold1" | "post15";
+
+function ReviewTimeline({ review: r }: { review: ReviewDetail }) {
+  const [view, setView] = useState<TimelineView>("all15");
+  const query = useQuery({
+    queryKey: ["review-timeline", r.id, view],
+    queryFn: () =>
+      api.getReviewTimeline({
+        id: r.id,
+        phase:
+          view === "all15"
+            ? "all"
+            : view === "pre1"
+              ? "pre"
+              : view === "hold1"
+                ? "hold"
+                : "post",
+        resolution: view === "all15" || view === "post15" ? "15m" : "1m",
+      }),
+  });
+  const isLongSide = r.side === "long" || r.side === "buy";
+  const tl = r.timeline;
+  const options: { key: TimelineView; label: string }[] =
+    r.kind === "spot"
+      ? [
+          { key: "all15", label: "全程15分钟" },
+          { key: "pre1", label: "成交前1分钟" },
+          { key: "post15", label: "成交后15分钟" },
+        ]
+      : [
+          { key: "all15", label: "全程15分钟" },
+          { key: "pre1", label: "开仓前1分钟" },
+          { key: "hold1", label: "持仓1分钟" },
+          { key: "post15", label: "平仓后15分钟" },
+        ];
+  const data = query.data;
+  return (
+    <div className="min-w-0">
+      <div
+        className="flex flex-wrap gap-1.5"
+        role="group"
+        aria-label="完整波动时间轴分段"
+      >
+        {options.map((o) => (
+          <button
+            key={o.key}
+            type="button"
+            aria-pressed={view === o.key}
+            onClick={() => setView(o.key)}
+            className="min-h-[34px] rounded-full px-3.5 text-[13px] font-medium transition-all active:scale-[0.97]"
+            style={{
+              background: view === o.key ? "var(--surface2)" : "#000000",
+              color: view === o.key ? ACCENT : "var(--dim)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+      <p className="num mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+        {r.kind === "spot"
+          ? `成交前24h ${tl.preCount} 根 · 成交后4h ${tl.postCount}/${tl.postExpected} 根`
+          : `开仓前24h ${tl.preCount} 根 · 持仓 ${tl.holdCount} 根分钟线 · 平仓后4h ${tl.postCount}/${tl.postExpected} 根`}
+        {tl.postComplete
+          ? " · 已完整"
+          : tl.postDueMs != null
+            ? ` · 平仓后段补全至 ${fmtDateTime(tl.postDueMs)}`
+            : " · 持仓中，平仓后开始记录后4小时"}
+        {tl.degraded && " · 分钟线已满90天，降级为15分钟线永久存"}
+      </p>
+      <div className="mt-1 min-w-0">
+        {query.isPending ? (
+          <p className="py-6 text-center text-sm text-[var(--dim)]">
+            时间轴加载中…
+          </p>
+        ) : query.isError ? (
+          <p className="py-6 text-center text-sm" style={{ color: DOWN }}>
+            时间轴加载失败，请稍后重试
+          </p>
+        ) : data && data.candles.length > 0 ? (
+          <>
+            <TimelineChart
+              candles={data.candles}
+              priceDec={r.priceDec}
+              symbol={r.symbol}
+              kind={r.kind}
+              openMs={r.openMs}
+              closeMs={r.closeMs}
+              openPrice={r.openPrice}
+              closePrice={r.closePrice}
+              isLongSide={isLongSide}
+              chartKey={`timeline-${r.id}-${view}`}
+            />
+            {data.actualIntervalMin > 1 && view !== "all15" && view !== "post15" && (
+              <p className="mt-1 text-[11px] text-[var(--dim)]">
+                {data.degraded
+                  ? "这段分钟线已降级为15分钟线（保留90天后降级、永久存）"
+                  : `这段太长，本图聚合为${data.actualIntervalMin}分钟显示；原始1分钟线已存，分段查看仍是分钟级`}
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="py-6 text-center text-sm text-[var(--dim)]">
+            这段时间轴还在补齐（行情源暂时没给全），下次刷新或打开复盘时自动重试
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ReviewDetailView({
   id,
   showToast,
@@ -1975,7 +2384,9 @@ function ReviewDetailView({
     queryKey: ["review", id],
     queryFn: () => api.getReviewDetail({ id }),
   });
-  const [snapPick, setSnapPick] = useState<"open" | "close" | null>(null);
+  const [snapPick, setSnapPick] = useState<"timeline" | "open" | "close">(
+    "timeline",
+  );
   const [interval, setIntervalKey] = useState<"15m" | "1h">("15m");
   const r = detail.data?.review;
   if (detail.isPending) {
@@ -1990,21 +2401,9 @@ function ReviewDetailView({
   }
   const dec = r.priceDec;
   const isLongSide = r.side === "long" || r.side === "buy";
-  // Default to the close scene, but only when its snapshot actually has
-  // candles — a failed close capture must not hide a good open scene
-  // behind an empty chart.
-  const snapHasCandles = (
-    s: ReviewDetail["openSnapshot"],
-  ): boolean => s != null && (s.m15.length > 0 || s.h1.length > 0);
-  const snapSide =
-    snapPick ??
-    (snapHasCandles(r.closeSnapshot)
-      ? "close"
-      : snapHasCandles(r.openSnapshot)
-        ? "open"
-        : r.closeSnapshot
-          ? "close"
-          : "open");
+  // The full fluctuation timeline is the default view; the open/close
+  // scene snapshots stay one tap away.
+  const snapSide = snapPick === "close" ? "close" : "open";
   const snapshot = snapSide === "close" ? r.closeSnapshot : r.openSnapshot;
   const candles = snapshot
     ? interval === "15m"
@@ -2059,9 +2458,11 @@ function ReviewDetailView({
           {(
             r.kind === "spot"
               ? [
+                  { key: "timeline" as const, label: "完整时间轴", has: true },
                   { key: "open" as const, label: "成交现场", has: r.openSnapshot != null },
                 ]
               : [
+                  { key: "timeline" as const, label: "完整时间轴", has: true },
                   { key: "open" as const, label: "开仓现场", has: r.openSnapshot != null },
                   { key: "close" as const, label: r.status === "liquidated" ? "爆仓现场" : "平仓现场", has: r.closeSnapshot != null },
                 ]
@@ -2070,35 +2471,44 @@ function ReviewDetailView({
               key={o.key}
               type="button"
               disabled={!o.has}
-              aria-pressed={snapSide === o.key}
+              aria-pressed={snapPick === o.key}
               onClick={() => setSnapPick(o.key)}
               className="min-h-[34px] rounded-full px-3.5 text-sm font-medium transition-all active:scale-[0.97] disabled:opacity-35"
               style={{
-                background: snapSide === o.key ? "var(--surface2)" : "transparent",
-                color: snapSide === o.key ? ACCENT : "var(--dim)",
+                background: snapPick === o.key ? "var(--surface2)" : "transparent",
+                color: snapPick === o.key ? ACCENT : "var(--dim)",
               }}
             >
               {o.label}
             </button>
           ))}
         </div>
-        <div className="w-[168px]">
-          <Seg
-            ariaLabel="复盘 K 线周期"
-            value={interval}
-            onChange={setIntervalKey}
-            options={[
-              { key: "15m", label: "15分钟" },
-              { key: "1h", label: "1小时" },
-            ]}
-          />
-        </div>
-        <span className="num text-[11px] text-[var(--dim)]">
-          {interval === "15m" ? "80 根" : "60 根"} · 含成交量
-          {snapshot ? ` · 来源 ${snapshot.source}` : ""}
-        </span>
+        {snapPick !== "timeline" && snapshot && snapshot.h1.length > 0 && (
+          <div className="w-[168px]">
+            <Seg
+              ariaLabel="复盘 K 线周期"
+              value={interval}
+              onChange={setIntervalKey}
+              options={[
+                { key: "15m", label: "15分钟" },
+                { key: "1h", label: "1小时" },
+              ]}
+            />
+          </div>
+        )}
+        {snapPick !== "timeline" && (
+          <span className="num text-[11px] text-[var(--dim)]">
+            {candles.length} 根{interval === "15m" ? "15分钟" : "1小时"}线 · 含成交量
+            {snapshot ? ` · 来源 ${snapshot.source}` : ""}
+          </span>
+        )}
       </div>
 
+      {snapPick === "timeline" ? (
+        <div className="mt-2 min-w-0">
+          <ReviewTimeline review={r} />
+        </div>
+      ) : (
       <div className="mt-2 min-w-0">
         {candles.length > 0 ? (
           <KlineChart
@@ -2119,7 +2529,8 @@ function ReviewDetailView({
           </p>
         )}
       </div>
-      {candles.length > 0 && (
+      )}
+      {snapPick !== "timeline" && candles.length > 0 && (
         <p className="num mt-1 text-[11px] text-[var(--dim)]">
           <span style={{ color: isLongSide ? UP : DOWN }}>
             {r.kind === "spot" ? "成交" : "开仓"} {fmtDateTime(r.openMs)} @ {fmtPrice(r.openPrice, dec)}
@@ -2168,6 +2579,40 @@ function ReviewDetailView({
         {r.closePrice != null && (
           <ReviewStat label="资金费率（平仓时）" value={fmtFundingRate(r.closeFundingRate)} />
         )}
+        <ReviewStat
+          label={r.kind === "spot" ? "未平仓量（成交时）" : "未平仓量（开仓时）"}
+          value={r.openOi != null ? fmtOi(r.openOi, r.symbol) : "—"}
+          sub={
+            r.openOi != null
+              ? `≈ ${(r.openOi * r.openPrice).toLocaleString("en-US", { maximumFractionDigits: 0 })} USDT`
+              : undefined
+          }
+        />
+        {r.closePrice != null && (
+          <ReviewStat
+            label="未平仓量（平仓时）"
+            value={r.closeOi != null ? fmtOi(r.closeOi, r.symbol) : "—"}
+            sub={
+              r.closeOi != null
+                ? `≈ ${(r.closeOi * r.closePrice).toLocaleString("en-US", { maximumFractionDigits: 0 })} USDT`
+                : undefined
+            }
+          />
+        )}
+        {r.openIndicators && (
+          <ReviewStat
+            label={r.kind === "spot" ? "指标（成交时）" : "指标（开仓时）"}
+            value={`RSI14 ${r.openIndicators.rsi14 != null ? r.openIndicators.rsi14.toFixed(1) : "—"}`}
+            sub={`MACD柱 ${fmtMacd(r.openIndicators.macdHist)} · 量比 ${r.openIndicators.volRatio != null ? r.openIndicators.volRatio.toFixed(2) : "—"}`}
+          />
+        )}
+        {r.closePrice != null && r.closeIndicators && (
+          <ReviewStat
+            label="指标（平仓时）"
+            value={`RSI14 ${r.closeIndicators.rsi14 != null ? r.closeIndicators.rsi14.toFixed(1) : "—"}`}
+            sub={`MACD柱 ${fmtMacd(r.closeIndicators.macdHist)} · 量比 ${r.closeIndicators.volRatio != null ? r.closeIndicators.volRatio.toFixed(2) : "—"}`}
+          />
+        )}
         {r.kind === "futures" && (
           <>
             <ReviewStat
@@ -2208,7 +2653,9 @@ function ReviewDetailView({
       </div>
       {r.kind === "futures" && (
         <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
-          最大浮盈 / 浮亏按持仓期间每分钟 K 线极值跟踪（未扣手续费与资金费），每次刷新与每小时结算时更新。
+          最大浮盈 / 浮亏按持仓期间每分钟 K 线极值跟踪（未扣手续费与资金费）；指标按 15
+          分钟线计算，量比为最近一根已完成 15 分钟量 ÷ 前 20 根均量；未平仓量为交易所
+          5 分钟序列映射到每分钟，历史取不到的时段留空不编造。
         </p>
       )}
 
@@ -2241,9 +2688,9 @@ function ReviewSection({
   return (
     <div className="space-y-2">
       <p className="px-1 pb-1 text-xs leading-relaxed text-[var(--dim)]">
-        每笔开仓、平仓（含爆仓与现货成交）自动留存当时现场：15 分钟 K 线 80 根 + 1
-        小时 K 线 60 根带成交量，以及当时价格、资金费率、净值与仓位占比。无操作不记录。点开一笔看
-        K 线图上的开仓 / 平仓点，国际新闻复盘时按时间上网对照。
+        每笔交易前后完整波动自动留存：开仓前 24 小时分钟线、持仓全程分钟线（带未平仓量 /
+        资金费率 / 浮盈）、平仓后 4 小时 15 分钟线；快照含 32 根 15 分钟 K 线与 RSI /
+        MACD / 量比。分钟线保留 90 天后降级为 15 分钟线永久存。点开一笔看完整时间轴，国际新闻复盘时按时间上网对照。
       </p>
       {reviews.length === 0 && (
         <p className="py-6 text-center text-sm text-[var(--dim)]">

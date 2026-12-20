@@ -115,13 +115,16 @@ export const historyRounds = sqliteTable("history_rounds", {
 
 // One row per reviewed trade, written ONLY when a trade actually fills
 // (futures open / close / liquidation, spot buy / sell) — no operation,
-// no record. Each event stores the scene exactly as it was: 80 x 15m and
-// 60 x 1h candles with volume ending at the event, the price, funding
-// rate, total equity and position ratio at that moment. Futures rows
-// pair the open and close snapshots of one position and track the best
-// and worst unrealized PnL seen while it was held. Rows survive account
-// resets (they are the trading journal, not account state); open fields
-// stay null when a position opened before reviews existed.
+// no record. Each event stores the scene exactly as it was: a snapshot
+// of 32 x 15m candles with volume ending at the event plus RSI14, MACD,
+// volume ratio, open interest and funding rate (older rows hold the
+// previous 80 x 15m + 60 x 1h shape), the price, total equity and
+// position ratio at that moment. The full fluctuation timeline around
+// the trade lives in tradeTimelineCandles below. Futures rows pair the
+// open and close snapshots of one position and track the best and worst
+// unrealized PnL seen while it was held. Rows survive account resets
+// (they are the trading journal, not account state); open fields stay
+// null when a position opened before reviews existed.
 export const tradeReviews = sqliteTable("trade_reviews", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   kind: text("kind", { enum: ["futures", "spot"] }).notNull(),
@@ -164,8 +167,55 @@ export const tradeReviews = sqliteTable("trade_reviews", {
   grossPnl: real("gross_pnl"),
   fundingTotal: real("funding_total").notNull().default(0),
   netPnl: real("net_pnl"),
+  // Open interest (base-asset units, e.g. BTC) at the open / close
+  // moment, and JSON indicator packs { rsi14, macdDif, macdDea,
+  // macdHist, volRatio } computed on 15m candles ending at the event.
+  openOi: real("open_oi"),
+  closeOi: real("close_oi"),
+  openIndicators: text("open_indicators"),
+  closeIndicators: text("close_indicators"),
+  // Last time the timeline sync (pre / hold / post capture, backfill or
+  // post-completion) ran for this review; throttles repeat attempts.
+  timelineSyncedMs: integer("timeline_synced_ms").notNull().default(0),
   openReason: text("open_reason").notNull().default(""),
   reviewNote: text("review_note").notNull().default(""),
   createdMs: integer("created_ms").notNull(),
   updatedMs: integer("updated_ms").notNull(),
+});
+
+// Full fluctuation timeline per reviewed trade, in three phases:
+//   pre  — the 24h before the open/fill, 1-minute candles backfilled
+//          from exchange history at the moment the trade fills;
+//   hold — every 1-minute candle while a futures position is open,
+//          appended on each settlement run, with open interest, the
+//          funding rate of its settlement cycle and unrealized PnL at
+//          the candle close;
+//   post — the 4h after the close/fill, 15-minute candles, filled in
+//          as that time passes (so a review can show whether the exit
+//          was early).
+// 1-minute rows are kept for 90 days, then degraded in place to
+// 15-minute rows (same phase) and kept permanently — nothing is
+// deleted outright, resolution just steps down. Rows survive account
+// resets together with their review.
+export const tradeTimelineCandles = sqliteTable("trade_timeline_candles", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  reviewId: integer("review_id").notNull(),
+  phase: text("phase", { enum: ["pre", "hold", "post"] }).notNull(),
+  intervalMin: integer("interval_min").notNull(),
+  // Candle start, ms epoch.
+  t: integer("t").notNull(),
+  o: real("o").notNull(),
+  h: real("h").notNull(),
+  l: real("l").notNull(),
+  c: real("c").notNull(),
+  v: real("v").notNull(),
+  // Open interest in base-asset units (5-minute exchange series mapped
+  // onto each minute); null when the exchange no longer serves that
+  // far back — never interpolated or invented.
+  oi: real("oi"),
+  // Funding rate of the settlement cycle this candle belongs to.
+  fundingRate: real("funding_rate"),
+  // Unrealized PnL at candle close (hold phase only, before fees).
+  upnl: real("upnl"),
+  source: text("source").notNull().default(""),
 });

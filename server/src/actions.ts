@@ -278,14 +278,24 @@ async function getMarket(): Promise<Market | null> {
   };
 }
 
+// All eleven chart periods are native on every source in the chain
+// (Binance 1m..1w, Bybit minute counts + D/W, OKX 1m..1W), so no
+// client-side aggregation is ever needed and every candle is aligned
+// by the exchange itself.
 const BINANCE_INTERVAL: Record<string, string> = {
-  "1m": "1m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d",
+  "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m",
+  "1h": "1h", "2h": "2h", "4h": "4h", "6h": "6h", "12h": "12h",
+  "1d": "1d", "1w": "1w",
 };
 const BYBIT_INTERVAL: Record<string, string> = {
-  "1m": "1", "15m": "15", "1h": "60", "4h": "240", "1d": "D",
+  "1m": "1", "5m": "5", "15m": "15", "30m": "30",
+  "1h": "60", "2h": "120", "4h": "240", "6h": "360", "12h": "720",
+  "1d": "D", "1w": "W",
 };
 const OKX_INTERVAL: Record<string, string> = {
-  "1m": "1m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D",
+  "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m",
+  "1h": "1H", "2h": "2H", "4h": "4H", "6h": "6H", "12h": "12H",
+  "1d": "1D", "1w": "1W",
 };
 
 async function getCandles(
@@ -337,20 +347,44 @@ async function getCandles(
     // fall through to OKX
   }
   try {
-    const raw = (await fetchJson(
-      `https://www.okx.com/api/v5/market/candles?instId=${symbol}-USDT&bar=${OKX_INTERVAL[interval] ?? "15m"}&limit=${limit}` +
-        // OKX `after` returns candles starting before the timestamp, so
-        // +1 keeps the candle containing endTimeMs itself.
-        (endTimeMs != null ? `&after=${endTimeMs + 1}` : ""),
-    )) as { data?: string[][] };
-    const list = raw.data ?? [];
-    if (list.length > 0) {
-      const candles = list
-        .map((k) => ({
+    const bar = OKX_INTERVAL[interval] ?? "15m";
+    if (endTimeMs == null) {
+      const raw = (await fetchJson(
+        `https://www.okx.com/api/v5/market/candles?instId=${symbol}-USDT&bar=${bar}&limit=${Math.min(limit, 300)}`,
+      )) as { data?: string[][] };
+      const list = raw.data ?? [];
+      if (list.length > 0) {
+        const candles = list
+          .map((k) => ({
+            t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]), v: num(k[5]),
+          }))
+          .sort((a, b) => a.t - b.t);
+        return { candles, source: "okx" };
+      }
+    } else {
+      // Older pages: OKX market/candles only serves the recent window,
+      // history-candles pages backwards with `after` (100 per page).
+      const rows: Candle[] = [];
+      let after = endTimeMs + 1;
+      for (let page = 0; page < 6 && rows.length < limit; page++) {
+        const raw = (await fetchJson(
+          `https://www.okx.com/api/v5/market/history-candles?instId=${symbol}-USDT&bar=${bar}&limit=100&after=${after}`,
+        )) as { data?: string[][] };
+        const list = raw.data ?? [];
+        if (list.length === 0) break;
+        const pageRows = list.map((k) => ({
           t: num(k[0]), o: num(k[1]), h: num(k[2]), l: num(k[3]), c: num(k[4]), v: num(k[5]),
-        }))
-        .sort((a, b) => a.t - b.t);
-      return { candles, source: "okx" };
+        }));
+        rows.push(...pageRows);
+        after = Math.min(...pageRows.map((c) => c.t));
+        if (list.length < 100) break;
+      }
+      const byT = new Map<number, Candle>();
+      for (const c of rows) if (c.t <= endTimeMs) byT.set(c.t, c);
+      const candles = [...byT.values()]
+        .sort((a, b) => a.t - b.t)
+        .slice(-limit);
+      if (candles.length > 0) return { candles, source: "okx" };
     }
   } catch {
     // no source reachable
@@ -2726,10 +2760,16 @@ export const Actions = {
   }),
 
   getKlines: defineAction({
-    description: "获取某个 USDT 交易对指定周期的 K 线数据。",
+    description:
+      "获取某个 USDT 交易对指定周期（1m/5m/15m/30m/1h/2h/4h/6h/12h/1d/1w）的 K 线数据；传 beforeMs 可按需加载该时刻之前的更早历史。",
     request: z.object({
       symbol: z.enum(SYMBOLS),
-      interval: z.enum(["15m", "1h", "4h", "1d"]),
+      interval: z.enum([
+        "1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w",
+      ]),
+      // History paging: return candles starting before this moment.
+      beforeMs: z.number().int().positive().optional(),
+      limit: z.number().int().min(10).max(500).optional(),
     }),
     response: z.object({
       source: z.string(),
@@ -2741,7 +2781,12 @@ export const Actions = {
       ),
     }),
     async handler(_ctx, args) {
-      const got = await getCandles(args.symbol, args.interval, 120);
+      const got = await getCandles(
+        args.symbol,
+        args.interval,
+        args.limit ?? 300,
+        args.beforeMs != null ? args.beforeMs - 1 : undefined,
+      );
       if (!got) throw new Error("K 线数据暂时不可用，请稍后重试");
       return got;
     },

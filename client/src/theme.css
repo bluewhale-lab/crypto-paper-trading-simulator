@@ -20,23 +20,48 @@
   --text-4xl--line-height: 40px;
 }
 
-/* Pure-black terminal theme in the style of the reference design:
-   fluorescent lime is the single accent (primary actions, up moves,
-   selected states, equity curve); rose red is down / sell / danger.
-   Fixed dark in both system modes by design. */
+/* Muse UI 2.0 design tokens, refined in UI 1.1. Two themes share one
+   token set but keep distinct temperaments:
+   Neon (default) — pure black + fluorescent lime + rose, big radii,
+   solid lime selected pills, flat cards (no shadow).
+   Pro — blue-black professional terminal: deep navy surfaces, tighter
+   radii, restrained blue accent (soft selected pills instead of solid
+   fills), green up / red down, amber warnings, cards lifted by a fine
+   border + soft shadow.
+   Type hierarchy: hero numbers (asset / price) > PnL & change >
+   24h stats > funding / time / hints (--dim, --faint kept readable
+   at 11px on small phones).
+   Components read tokens (CSS vars here, PAL mirror in App.tsx for
+   SVG paint attributes); switching sets data-theme on <html>. */
 :root {
   color-scheme: dark;
   --bg: #000000;
   --surface: #121214;
   --surface2: #1c1c1f;
+  --track: #000000;
+  --track2: #2c2c30;
   --text: #ffffff;
   --dim: #8a8a93;
-  --border: #232327;
+  --faint: #70707c;
+  --border: #26262c;
+  --border-strong: #36363f;
   --accent: #b8f135;
   --on-accent: #16240a;
+  --accent-border: rgba(184, 241, 53, 0.45);
   --up: #b8f135;
+  --on-up: #16240a;
   --down: #ff4d7e;
-  --warn: #ff4d7e;
+  --on-down: #ffffff;
+  --warn: #b8f135;
+  --accent-soft: rgba(184, 241, 53, 0.12);
+  --down-soft: rgba(255, 77, 126, 0.12);
+  --header-bg: rgba(0, 0, 0, 0.92);
+  --nav-bg: rgba(18, 18, 20, 0.94);
+  /* Selected pill (period / leverage / record tabs): solid in Neon. */
+  --sel-bg: var(--accent);
+  --sel-text: var(--on-accent);
+  --sel-border: transparent;
+  --card-shadow: none;
   --radius: 18px;
   --radius-lg: 24px;
   --space-surface: var(--surface);
@@ -46,6 +71,68 @@
   --space-accent: var(--accent);
 }
 
+:root[data-theme="pro"] {
+  --bg: #0b1220;
+  --surface: #111c30;
+  --surface2: #18263f;
+  --track: #0b1220;
+  --track2: #26385a;
+  --text: #eef3fb;
+  --dim: #93a7c2;
+  --faint: #647b99;
+  --border: #22334f;
+  --border-strong: #2e4468;
+  --accent: #4da3ff;
+  --on-accent: #04101f;
+  --accent-border: rgba(77, 163, 255, 0.5);
+  --up: #2ebd85;
+  --on-up: #04150d;
+  --down: #f6465d;
+  --on-down: #ffffff;
+  --warn: #f0b90b;
+  --accent-soft: rgba(77, 163, 255, 0.14);
+  --down-soft: rgba(246, 70, 93, 0.14);
+  --header-bg: rgba(11, 18, 32, 0.92);
+  --nav-bg: rgba(17, 28, 48, 0.94);
+  /* Pro restraint: selected pills are soft blue, not solid fills. */
+  --sel-bg: var(--accent-soft);
+  --sel-text: var(--accent);
+  --sel-border: var(--accent-border);
+  --card-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.03),
+    0 10px 28px rgba(0, 0, 0, 0.32);
+  --radius: 14px;
+  --radius-lg: 18px;
+}
+
+/* Main cards: flat in Neon, softly lifted in Pro. */
+.card {
+  box-shadow: var(--card-shadow);
+}
+
+/* Bottom clearance for page content under the fixed five-tab nav.
+   Nav height = pt-1.5 (0.375rem) + 54px tab + pb-safe, where pb-safe
+   is max(var(--twsa-safe-area-inset-bottom), 1.25rem) — the shell's
+   tab-bar / Android safe-area allowance. Deriving the reserve from
+   the same variable keeps buy/sell buttons fully clear of the nav
+   on every device instead of relying on a fixed padding guess. */
+.pb-nav-clear {
+  padding-bottom: calc(
+    3.75rem + max(var(--twsa-safe-area-inset-bottom, 0px), 1.25rem) + 1.5rem
+  );
+}
+.scroll-mb-nav {
+  scroll-margin-bottom: calc(
+    3.75rem + max(var(--twsa-safe-area-inset-bottom, 0px), 1.25rem) + 1rem
+  );
+}
+
+/* Keyboard focus stays visible without disturbing touch use. */
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .num {
   font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
     "Liberation Mono", monospace;
@@ -53,19 +140,59 @@
   letter-spacing: -0.01em;
 }
 
-/* Lightweight transitions: tab / panel switches fade in, buttons ease. */
-@keyframes fadeSlide {
+/* UI 1.3 interaction feedback, all lightweight:
+   page / tab switches fade in 150ms with no slide or bounce;
+   dialogs fade with a slight rise; the refresh icon turns once;
+   theme colors cross-fade 200ms only during the switch. */
+@keyframes fadeIn {
   from {
     opacity: 0;
-    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 .fade-slide {
-  animation: fadeSlide 0.22s ease both;
+  animation: fadeIn 0.15s ease both;
+}
+
+@keyframes backdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.dialog-backdrop {
+  animation: backdropIn 0.18s ease both;
+}
+
+@keyframes spinOnce {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spin-once {
+  display: inline-flex;
+  animation: spinOnce 0.65s ease-in-out both;
+}
+
+/* Present only while toggling Neon/Pro (removed after ~260ms), so
+   surfaces and text cross-fade instead of flashing, while live
+   prices and the K-line keep updating instantly the rest of the time. */
+:root.theme-anim *,
+:root.theme-anim *::before,
+:root.theme-anim *::after {
+  transition:
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease,
+    fill 0.2s ease,
+    stroke 0.2s ease !important;
 }
 
 @keyframes toastIn {
@@ -85,7 +212,7 @@
 @keyframes sheetUp {
   from {
     opacity: 0;
-    transform: translateY(14px);
+    transform: translateY(8px);
   }
   to {
     opacity: 1;
@@ -93,14 +220,21 @@
   }
 }
 .sheet-up {
-  animation: sheetUp 0.24s ease both;
+  animation: sheetUp 0.2s ease-out both;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .fade-slide,
   .toast-in,
-  .sheet-up {
+  .sheet-up,
+  .dialog-backdrop,
+  .spin-once {
     animation: none;
+  }
+  :root.theme-anim *,
+  :root.theme-anim *::before,
+  :root.theme-anim *::after {
+    transition: none !important;
   }
 }
 
@@ -109,7 +243,34 @@
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
   }
+  /* Press feedback (UI 1.3): slight scale is set per button as
+     active:scale-[0.98]; brightness lifts here so every button
+     answers the finger. Transform only — touch area never shrinks. */
+  button {
+    -webkit-tap-highlight-color: transparent;
+    transition-property: scale, filter, background-color, border-color, color, opacity;
+    transition-duration: 0.15s;
+    transition-timing-function: ease;
+  }
+  button:active:not(:disabled) {
+    filter: brightness(1.14);
+  }
   body {
     background: var(--bg);
   }
+}
+
+/* Native horizontal scroll strips (symbol cards, period bar): real
+   overflow-x scrolling with momentum, no visible scrollbar, and
+   overscroll contained so swiping the strip never chains to the page. */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.touch-scroll-x {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }

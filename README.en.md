@@ -2,13 +2,13 @@
 
 [中文](README.md) | English
 
-![Version](https://img.shields.io/badge/version-v0.4.1-blueviolet)
+![Version](https://img.shields.io/badge/version-v0.5.0-blueviolet)
 ![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
 ![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
 ![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Current version: **v0.4.1** (standalone edition: runs on your own machine, used from your browser)
+Current version: **v0.5.0** (standalone edition: runs on your own machine, used from your browser)
 
 A cryptocurrency paper-trading simulator wired to **real market data** with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement. The prices are real, the money is fake, and the rules follow real-exchange conventions.
 
@@ -105,6 +105,7 @@ For questions and feature requests, please open an Issue — or reach out by ema
 
 ## Changelog
 
+- **v0.5.0** (2026-12-21): Muse UI 1.3 frozen — five-tab bottom navigation (Home/Market/Trade/Assets/Records), Neon pure-black fluorescent and Pro deep blue-black themes with local persistence, large market price integrated with the candlestick chart; 11 chart periods with swipe selection that remembers period and symbol, one-finger drag / pinch zoom / long-press crosshair / double-tap reset, EMA/MACD/RSI/KDJ/BOLL/VOL indicator toggles, in-app price alerts; refined visual hierarchy and interaction feedback (press scale, page fade, theme transition), fixing period-capsule clipping and buy/sell buttons hidden under the bottom navigation. Trading engine and rules unchanged; existing databases migrate automatically without data loss.
 - **v0.4.1** (2026-12-20): Trade reviews upgraded to a full fluctuation record — 24h of 1-minute candles before the open (backfilled from exchange history at the fill), every 1-minute candle while held with open interest, funding rate and unrealized PnL, and 4h of 15-minute candles after the close; open/close snapshots store 32 x 15m candles plus RSI14, MACD, volume ratio, open interest and funding rate. Minute rows are kept for 90 days, then degraded to 15-minute rows and kept permanently — nothing is deleted; older trades backfill automatically when their review is opened. Trading rules unchanged; existing databases migrate automatically without data loss.
 - **v0.4.0** (2026-12-17): Trade review records — every fill automatically saves the candle and account scene at that moment, with entry/exit markers and review notes; plus bug fixes. Trading rules unchanged.
 - **v0.3.0** (2026-12-16): Equity-curve system upgrade — the hour/day/week/month/all period switcher is gone, replaced by a full lifetime equity curve: recorded continuously from account opening, full view by default, a detail mode you can swipe through, tap any point for its time, equity and change, all-time high/low/latest stats, and render-only downsampling that never deletes raw records. Recording rules: every fill is recorded, equity moves over 0.1% are recorded (at most one per 5 minutes), plus an hourly fallback point; unchanged equity no longer writes flat points. Resetting archives the whole curve into the round history, and each new round records independently. Visuals: thick glowing line with dot-gradient fill, a dashed 100k principal baseline with magenta fill below it, capsule labels for high/low/latest that never sit on the line, a dimmed reset button with confirmation, top safe-area padding, and the third ticker card fully visible. Trading rules unchanged; existing databases migrate automatically without data loss.

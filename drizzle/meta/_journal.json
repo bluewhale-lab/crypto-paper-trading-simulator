@@ -36,6 +36,13 @@
       "when": 1797760201976,
       "tag": "0005_add_trade_timeline_candles_and_snapshot_indicators",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798341224270,
+      "tag": "0006_add_profit_trigger_rules",
+      "breakpoints": true
     }
   ]
 }

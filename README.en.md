@@ -2,13 +2,13 @@
 
 [中文](README.md) | English
 
-![Version](https://img.shields.io/badge/version-v0.5.0-blueviolet)
+![Version](https://img.shields.io/badge/version-v0.6.0-blueviolet)
 ![Data](https://img.shields.io/badge/market%20data-Binance%20public%20API-2ea44f)
 ![Funds](https://img.shields.io/badge/funds-virtual%20USDT-blue)
 ![Spot](https://img.shields.io/badge/spot%20%2B%20perpetuals-1--20x-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Current version: **v0.5.0** (standalone edition: runs on your own machine, used from your browser)
+Current version: **v0.6.0** (standalone edition: runs on your own machine, used from your browser)
 
 A cryptocurrency paper-trading simulator wired to **real market data** with **virtual funds**: spot + USDT-margined perpetuals with slippage, fees, dynamic liquidation prices and funding-rate settlement. The prices are real, the money is fake, and the rules follow real-exchange conventions.
 
@@ -105,6 +105,7 @@ For questions and feature requests, please open an Issue — or reach out by ema
 
 ## Changelog
 
+- **v0.6.0** (2026-12-27): UI 1.4 trading-interaction polish + profit-trigger auto close. Click order-book levels to fill limit price, quantity slider, chart period anti-double-tap and scroll mis-tap guards; restrained aurora background, icons and Chinese names for all 12 pairs, price pulse, glowing equity curve, dollar-green breathing total-assets display; market page split into futures long/short and spot buy/sell entries; record amounts no longer overlap; live price merged into the forming candle, drag to browse history, single-row periods (1m/5m/15m/30m/1h/4h + dropdown), futures trade markers as circled long/short characters (green open, red close); prominent one-tap full-close button with partial close as a small entry. Server: 12-pair quote cache with staleness guard (fill within 5s, refresh then fill at 5-15s, reject beyond 15s), instant fills with async review backfill; new profit-trigger auto close — set a net-profit target on a futures position and the server watches with a 40s-per-minute 2s sampling window plus 1-minute candle extreme back-check, closing the whole position on touch, with a rule card showing check time, estimated net profit, quote age and check log. Note: docs screenshots still show the previous UI; updated screenshots pending. Existing databases migrate automatically; user data stays local and is never sent back.
 - **v0.5.0** (2026-12-21): Muse UI 1.3 frozen — five-tab bottom navigation (Home/Market/Trade/Assets/Records), Neon pure-black fluorescent and Pro deep blue-black themes with local persistence, large market price integrated with the candlestick chart; 11 chart periods with swipe selection that remembers period and symbol, one-finger drag / pinch zoom / long-press crosshair / double-tap reset, EMA/MACD/RSI/KDJ/BOLL/VOL indicator toggles, in-app price alerts; refined visual hierarchy and interaction feedback (press scale, page fade, theme transition), fixing period-capsule clipping and buy/sell buttons hidden under the bottom navigation. Trading engine and rules unchanged; existing databases migrate automatically without data loss.
 - **v0.4.1** (2026-12-20): Trade reviews upgraded to a full fluctuation record — 24h of 1-minute candles before the open (backfilled from exchange history at the fill), every 1-minute candle while held with open interest, funding rate and unrealized PnL, and 4h of 15-minute candles after the close; open/close snapshots store 32 x 15m candles plus RSI14, MACD, volume ratio, open interest and funding rate. Minute rows are kept for 90 days, then degraded to 15-minute rows and kept permanently — nothing is deleted; older trades backfill automatically when their review is opened. Trading rules unchanged; existing databases migrate automatically without data loss.
 - **v0.4.0** (2026-12-17): Trade review records — every fill automatically saves the candle and account scene at that moment, with entry/exit markers and review notes; plus bug fixes. Trading rules unchanged.

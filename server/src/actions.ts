@@ -4,7 +4,12 @@
 // (Binance first, Bybit second, OKX as a reachable fallback; no keys).
 // Every refresh / trade / hourly settleCheck runs the settlement engine:
 // pending limit fills, liquidation checks and missed funding settlements,
-// all judged on 1-minute candles per the agreed rules.
+// all judged on 1-minute candles per the agreed rules. The 12-pair quote
+// is cached server-side with staleness protection on the order path
+// (<=5s fills directly, 5-15s refreshes first, >15s is rejected), fills
+// return immediately while review/timeline capture completes async, and
+// profit-trigger rules auto-close a whole futures position server-side
+// even with the page closed (see the profit-trigger section).
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./runtime";
 import {
@@ -61,6 +66,25 @@ const PRE_TIMELINE_MS = 24 * 3600 * 1000;
 const POST_TIMELINE_MS = 4 * 3600 * 1000;
 const DEGRADE_AFTER_MS = 90 * 24 * 3600 * 1000;
 const SNAPSHOT_M15_COUNT = 32;
+// Quote cache / staleness protection: an order may fill on a cached
+// 12-pair quote at most MARKET_FRESH_MS old; between that and
+// MARKET_STALE_MS the quote is refreshed over REST first; older than
+// MARKET_STALE_MS the order is rejected outright (the user's decision
+// was made on a stale screen) and a refresh is kicked off so the retry
+// sees live prices. Profit-trigger checks likewise never fire on a
+// quote older than MARKET_STALE_MS.
+const MARKET_FRESH_MS = 5_000;
+const MARKET_STALE_MS = 15_000;
+// Profit-trigger watcher: sample every 2s inside the first 40s of each
+// minute, then back-check 1m candle extremes once per minute so a
+// needle through the trigger price between samples (or in the 20s gap)
+// still fills, at the trigger price. Check log entries kept per rule.
+const PROFIT_WATCH_WINDOW_SEC = 40;
+const PROFIT_WATCH_INTERVAL_MS = 2_000;
+const PROFIT_CHECK_LOG_MAX = 30;
+// Candle back-checks only look this far back: after a long server
+// outage an ancient needle must not retroactively fill a rule.
+const PROFIT_CANDLE_LOOKBACK_MS = 16 * MINUTE_MS;
 // Recorded points are the account's lifetime history and are never deleted
 // or aggregated away server-side; when there are many, the client only
 // downsamples what it draws.
@@ -118,6 +142,9 @@ type Market = {
   tickers: Map<Sym, Ticker>;
   funding: Map<Sym, number>;
   nextFundingMs: number;
+  // When the ticker snapshot was received (ms epoch); drives the quote
+  // cache age / staleness protection.
+  fetchedMs: number;
 };
 
 async function fetchJson(url: string, timeoutMs = 9000): Promise<unknown> {
@@ -253,7 +280,7 @@ async function fetchFunding(): Promise<{ rates: Map<Sym, number>; nextMs: number
   return { rates, nextMs };
 }
 
-async function getMarket(): Promise<Market | null> {
+async function fetchMarketFresh(): Promise<Market | null> {
   let source: Source = "binance";
   let tickers = await binanceTickers();
   if (!tickers) {
@@ -265,6 +292,9 @@ async function getMarket(): Promise<Market | null> {
     tickers = await okxTickers();
   }
   if (!tickers) return null;
+  // Stamp the quote age from when the tickers landed, not from after
+  // the (slower) funding fetch, so staleness is never understated.
+  const fetchedMs = Date.now();
   const funding = await fetchFunding();
   const now = Date.now();
   const nextBoundary =
@@ -275,7 +305,46 @@ async function getMarket(): Promise<Market | null> {
     tickers,
     funding: funding.rates,
     nextFundingMs: funding.nextMs > now ? funding.nextMs : nextBoundary,
+    fetchedMs,
   };
+}
+
+// Server-side 12-pair quote cache. Concurrent callers share one REST
+// refresh; a failed refresh keeps the previous cache (its age keeps
+// growing, which is exactly what the staleness checks read).
+let marketCache: Market | null = null;
+let marketInflight: Promise<Market | null> | null = null;
+
+function refreshMarketCache(): Promise<Market | null> {
+  if (marketInflight) return marketInflight;
+  const run = fetchMarketFresh()
+    .catch(() => null)
+    .then((m) => {
+      if (m) marketCache = m;
+      return m;
+    })
+    .finally(() => {
+      if (marketInflight === run) marketInflight = null;
+    });
+  marketInflight = run;
+  return run;
+}
+
+/**
+ * Cached quote when fresh (<= MARKET_FRESH_MS), otherwise a REST
+ * refresh. On refresh failure a still-usable cache (<= MARKET_STALE_MS)
+ * is served; beyond that null, so settlement/display never silently
+ * run on ancient prices. `force` always refreshes (explicit refresh).
+ */
+async function getMarket(opts?: { force?: boolean }): Promise<Market | null> {
+  const cache = marketCache;
+  if (!opts?.force && cache && Date.now() - cache.fetchedMs <= MARKET_FRESH_MS) {
+    return cache;
+  }
+  const fresh = await refreshMarketCache();
+  if (fresh) return fresh;
+  if (cache && Date.now() - cache.fetchedMs <= MARKET_STALE_MS) return cache;
+  return null;
 }
 
 // All eleven chart periods are native on every source in the chain
@@ -1030,6 +1099,26 @@ async function safely(label: string, fn: () => Promise<void>): Promise<void> {
   } catch (e) {
     console.error(`trade review ${label} failed`, e);
   }
+}
+
+// Review/timeline capture runs on a serialized background queue: a fill
+// lands in the DB and returns immediately, the snapshot + timeline
+// backfill completes async (the standalone server is long-running, so
+// queued work finishes with the page closed). Serialization also keeps
+// two captures for the same review from racing each other's
+// delete-then-insert timeline writes. enqueueReview is awaited only on
+// non-order paths (refresh / settleCheck / opening a review).
+let reviewChain: Promise<void> = Promise.resolve();
+function enqueueReview(
+  label: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const run = reviewChain.then(() => safely(label, fn));
+  reviewChain = run.catch(() => {});
+  return run;
+}
+function scheduleReview(label: string, fn: () => Promise<void>): void {
+  void enqueueReview(label, fn);
 }
 
 type ReviewOpenFields = {
@@ -1890,7 +1979,8 @@ async function liquidatePosition(
     net: grossRef,
   });
   pos.status = "liquidated";
-  await safely("liquidation", async () => {
+  await cancelProfitRulesForPosition(ctx, pos.id, "liquidated");
+  scheduleReview("liquidation", async () => {
     await updateExcursion(ctx, pos, [
       ...excursion,
       { t: whenMs, price: settlePrice },
@@ -2052,7 +2142,8 @@ async function fillLimitOrder(
       positionId: order.positionId,
     })
     .where(eq(schema.orders.id, order.id));
-  if (review) await safely("limit fill", review);
+  // Fill is already persisted; snapshot/timeline completes async.
+  if (review) scheduleReview("limit fill", review);
   return created;
 }
 
@@ -2064,7 +2155,7 @@ async function fillLimitOrder(
 async function runSettlement(
   ctx: Ctx,
   market: Market,
-  opts?: { maintainTimelines?: boolean },
+  opts?: { maintainTimelines?: boolean; deferReviewWork?: boolean },
 ): Promise<SettleResult> {
   const db = ctx.db<typeof schema>();
   const account = await ensureAccount(ctx);
@@ -2193,8 +2284,14 @@ async function runSettlement(
     }
   }
 
-  // ---- review excursion: fold this run's 1m extremes into each open
-  // position's best/worst unrealized PnL for later 复盘.
+  // ---- review work: fold this run's 1m extremes into each open
+  // position's best/worst unrealized PnL, and append this run's 1m
+  // candles to each open position's hold phase (OHLCV + OI + funding +
+  // unrealized PnL), so the whole holding period is on record minute
+  // by minute. OI history is fetched once per symbol per run and
+  // shared across positions. On the order path this is deferred to
+  // the background queue so a fill never waits on review capture.
+  const reviewWork = async (): Promise<void> => {
   for (const pos of positions) {
     if (pos.status !== "open") continue;
     await safely("excursion", () =>
@@ -2205,11 +2302,6 @@ async function runSettlement(
       ),
     );
   }
-
-  // ---- review timeline: append this run's 1m candles to each open
-  // position's hold phase (OHLCV + OI + funding + unrealized PnL), so
-  // the whole holding period is on record minute by minute. OI history
-  // is fetched once per symbol per run and shared across positions.
   const oiBySymbol = new Map<string, OiPoint[]>();
   for (const pos of positions) {
     if (pos.status !== "open" || !isSym(pos.symbol)) continue;
@@ -2237,6 +2329,12 @@ async function runSettlement(
         oiSeries,
       });
     });
+  }
+  };
+  if (opts?.deferReviewWork) {
+    scheduleReview("settlement review", reviewWork);
+  } else {
+    await enqueueReview("settlement review", reviewWork);
   }
 
   // ---- funding backfill for positions filled retroactively in this run:
@@ -2282,7 +2380,9 @@ async function runSettlement(
   // Timeline maintenance rides refresh + the hourly cron only, never a
   // trade action, so backfilling an old trade can't delay a fill.
   if (opts?.maintainTimelines) {
-    await safely("timeline maintain", () => maintainTimelines(ctx, market));
+    await enqueueReview("timeline maintain", () =>
+      maintainTimelines(ctx, market),
+    );
   }
   return result;
 }
@@ -2403,10 +2503,110 @@ const historyZ = z.object({
     z.object({ t: z.number(), v: z.number(), k: z.string().optional() }),
   ),
 });
+const profitCheckLogEntryZ = z.object({
+  t: z.number(),
+  price: z.number().nullable(),
+  estNetPnl: z.number().nullable(),
+  marketAgeMs: z.number().nullable(),
+  note: z.string(),
+});
+const profitTriggerZ = z.object({
+  id: z.number(), positionId: z.number(), symbol: z.string(),
+  side: z.string(), targetNetPnl: z.number(),
+  triggerPrice: z.number().nullable(), status: z.string(),
+  createdMs: z.number(), updatedMs: z.number(),
+  lastCheckedMs: z.number().nullable(), lastPrice: z.number().nullable(),
+  lastEstNetPnl: z.number().nullable(),
+  lastMarketAgeMs: z.number().nullable(), lastCheckNote: z.string(),
+  checkLog: z.array(profitCheckLogEntryZ),
+  triggeredMs: z.number().nullable(),
+  triggeredPrice: z.number().nullable(),
+  triggeredNetPnl: z.number().nullable(),
+  cancelledMs: z.number().nullable(), cancelReason: z.string(),
+});
+type ProfitTriggerOut = z.infer<typeof profitTriggerZ>;
+type ProfitRule = typeof schema.profitTriggerRules.$inferSelect;
+type ProfitCheckEntry = z.infer<typeof profitCheckLogEntryZ>;
+
+function parseCheckLog(raw: string): ProfitCheckEntry[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (e): e is ProfitCheckEntry =>
+        typeof e === "object" && e !== null &&
+        typeof (e as ProfitCheckEntry).t === "number" &&
+        typeof (e as ProfitCheckEntry).note === "string",
+    ).map((e) => ({
+      t: e.t,
+      price: typeof e.price === "number" ? e.price : null,
+      estNetPnl: typeof e.estNetPnl === "number" ? e.estNetPnl : null,
+      marketAgeMs:
+        typeof e.marketAgeMs === "number" ? e.marketAgeMs : null,
+      note: e.note,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function profitTriggerOut(r: ProfitRule): ProfitTriggerOut {
+  return {
+    id: r.id, positionId: r.positionId, symbol: r.symbol,
+    side: r.side, targetNetPnl: r.targetNetPnl,
+    triggerPrice: r.triggerPrice, status: r.status,
+    createdMs: r.createdMs, updatedMs: r.updatedMs,
+    lastCheckedMs: r.lastCheckedMs > 0 ? r.lastCheckedMs : null,
+    lastPrice: r.lastPrice, lastEstNetPnl: r.lastEstNetPnl,
+    lastMarketAgeMs: r.lastMarketAgeMs, lastCheckNote: r.lastCheckNote,
+    checkLog: parseCheckLog(r.checkLog),
+    triggeredMs: r.triggeredMs, triggeredPrice: r.triggeredPrice,
+    triggeredNetPnl: r.triggeredNetPnl,
+    cancelledMs: r.cancelledMs, cancelReason: r.cancelReason,
+  };
+}
+
+/**
+ * Rules for display: every active rule plus the most recently finished
+ * ones, so the UI can show a triggered/cancelled outcome after the
+ * page is reopened, not just while the rule is live.
+ */
+async function loadProfitTriggers(ctx: Ctx): Promise<ProfitTriggerOut[]> {
+  const db = ctx.db<typeof schema>();
+  const active = await db
+    .select()
+    .from(schema.profitTriggerRules)
+    .where(eq(schema.profitTriggerRules.status, "active"))
+    .orderBy(desc(schema.profitTriggerRules.id));
+  const finished = await db
+    .select()
+    .from(schema.profitTriggerRules)
+    .where(
+      or(
+        eq(schema.profitTriggerRules.status, "triggered"),
+        eq(schema.profitTriggerRules.status, "cancelled"),
+      ),
+    )
+    .orderBy(desc(schema.profitTriggerRules.updatedMs))
+    .limit(10);
+  const seen = new Set<number>();
+  const out: ProfitTriggerOut[] = [];
+  for (const r of [...active, ...finished]) {
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    out.push(profitTriggerOut(r));
+  }
+  return out;
+}
+
 const stateResponse = z.object({
   marketOk: z.boolean(),
   source: z.string(),
   updatedMs: z.number(),
+  // Quote snapshot time / age so the UI can show 行情年龄 and warn
+  // before an order would hit the staleness rejection.
+  marketFetchedMs: z.number().nullable(),
+  marketAgeMs: z.number().nullable(),
   nextFundingMs: z.number(),
   tickers: z.array(tickerZ),
   account: z.object({
@@ -2419,6 +2619,7 @@ const stateResponse = z.object({
   orders: z.array(orderZ),
   bills: z.array(billZ),
   history: z.array(historyZ),
+  profitTriggers: z.array(profitTriggerZ),
   equityCurve: z.array(
     z.object({ t: z.number(), v: z.number(), k: z.string().optional() }),
   ),
@@ -2430,6 +2631,7 @@ async function buildState(
   market: Market | null,
   opts?: { forceTrade?: boolean; tradeMs?: number },
 ): Promise<StateOut> {
+  ensureProfitWatcher(ctx);
   const db = ctx.db<typeof schema>();
   const account = await ensureAccount(ctx);
   const now = Date.now();
@@ -2565,10 +2767,14 @@ async function buildState(
     .orderBy(desc(schema.historyRounds.id))
     .limit(50);
 
+  const profitTriggers = await loadProfitTriggers(ctx);
+
   return {
     marketOk: market != null,
     source: market?.source ?? "none",
     updatedMs: now,
+    marketFetchedMs: market?.fetchedMs ?? null,
+    marketAgeMs: market ? Math.max(0, now - market.fetchedMs) : null,
     nextFundingMs:
       market?.nextFundingMs ??
       Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS +
@@ -2621,6 +2827,7 @@ async function buildState(
       startedMs: h.startedMs, endedMs: h.endedMs,
       equityCurve: parseCurve(h.equityCurve ?? "[]"),
     })),
+    profitTriggers,
     equityCurve: curve,
   };
 }
@@ -2628,10 +2835,598 @@ async function buildState(
 const okResponse = z.object({ ok: z.literal(true), message: z.string() });
 type OkOut = z.infer<typeof okResponse>;
 
+/**
+ * Order-path quote with staleness protection:
+ *   cache <= 5s old   -> fill on it directly;
+ *   cache 5-15s old   -> REST-refresh first, then fill on the fresh quote;
+ *   cache > 15s old   -> reject the order (decision was made on a stale
+ *                        screen); a refresh is kicked off so the retry
+ *                        is judged on live prices;
+ *   no cache yet      -> fetch, then fill (first order after boot).
+ * A failed refresh in the 5-15s band also rejects rather than filling
+ * on a quote that is aging past the limit.
+ */
 async function freshMarketOrThrow(): Promise<Market> {
-  const market = await getMarket();
-  if (!market) throw new Error("行情源暂时不可用，请稍后重试");
-  return market;
+  const cache = marketCache;
+  const ageMs = cache ? Date.now() - cache.fetchedMs : null;
+  if (cache && ageMs != null && ageMs <= MARKET_FRESH_MS) return cache;
+  if (cache && ageMs != null && ageMs > MARKET_STALE_MS) {
+    // Refresh before rejecting so the retry is judged on live prices
+    // (the refresh itself can take a second or two over REST).
+    await refreshMarketCache();
+    throw new Error(
+      `行情已过期（${(ageMs / 1000).toFixed(1)} 秒未更新，超过 15 秒），已拒绝下单；已自动刷新行情，请确认最新价格后重试`,
+    );
+  }
+  const fresh = await refreshMarketCache();
+  if (!fresh) {
+    throw new Error(
+      cache
+        ? `行情刷新失败且缓存已 ${(Math.max(0, Date.now() - cache.fetchedMs) / 1000).toFixed(1)} 秒未更新，已拒绝下单，请稍后重试`
+        : "行情源暂时不可用，已拒绝下单，请稍后重试",
+    );
+  }
+  const freshAgeMs = Date.now() - fresh.fetchedMs;
+  if (freshAgeMs > MARKET_STALE_MS) {
+    throw new Error(
+      `行情已过期（刷新后仍 ${(freshAgeMs / 1000).toFixed(1)} 秒未更新，超过 15 秒），已拒绝下单，请稍后重试`,
+    );
+  }
+  return fresh;
+}
+
+// --------------------------------------------------- profit-trigger rules
+//
+// A rule watches ONE open futures position: when the estimated net PnL
+// of closing the whole position right now (price move minus open fee,
+// close fee, close slippage and funding already paid — exactly the
+// closePosition math) reaches the target, the entire position is
+// closed at market. Never a partial close. The watcher runs in this
+// server process, so it keeps checking with the page closed; it is
+// started lazily by refresh / settleCheck / rule actions / buildState
+// (the standalone entry's 60s settleCheck guarantees it within a
+// minute of boot even if nobody opens the page).
+
+/** Estimated net PnL of closing the whole position at refPrice now. */
+function estNetPnlAt(pos: Pos, refPrice: number): number {
+  const sym = pos.symbol as Sym;
+  const exec = roundPrice(
+    sym,
+    pos.side === "long"
+      ? refPrice * (1 - SLIPPAGE_RATE)
+      : refPrice * (1 + SLIPPAGE_RATE),
+  );
+  const closeFee = money(pos.qty * exec * FUTURES_FEE_RATE);
+  const grossExec = dirSign(pos.side) * (exec - pos.entryPrice) * pos.qty;
+  const payout = Math.max(0, money(effMargin(pos) + grossExec - closeFee));
+  return money(payout - pos.margin - pos.openFee);
+}
+
+/**
+ * Reference price at which estimated net PnL equals the target
+ * (closed-form inverse of estNetPnlAt, ignoring tick rounding and the
+ * payout floor, both irrelevant near a profit target). A needle that
+ * pierces this price and snaps back fills at this price.
+ */
+function profitTriggerPrice(pos: Pos, targetNetPnl: number): number {
+  const sym = pos.symbol as Sym;
+  const fixed = pos.fundingPaid + pos.openFee;
+  let ref: number;
+  if (pos.side === "long") {
+    const exec =
+      (targetNetPnl + pos.entryPrice * pos.qty + fixed) /
+      (pos.qty * (1 - FUTURES_FEE_RATE));
+    ref = exec / (1 - SLIPPAGE_RATE);
+  } else {
+    const exec =
+      (pos.entryPrice * pos.qty - fixed - targetNetPnl) /
+      (pos.qty * (1 + FUTURES_FEE_RATE));
+    ref = exec / (1 + SLIPPAGE_RATE);
+  }
+  // Round outward to the tick (long up, short down) so filling at the
+  // trigger price does not undershoot the target by tick rounding.
+  const f = 10 ** priceDec(sym);
+  const ticked =
+    pos.side === "long"
+      ? Math.ceil((ref - 1e-12) * f) / f
+      : Math.floor((ref + 1e-12) * f) / f;
+  return Math.max(ticked, 0);
+}
+
+/** Single-symbol spot price over REST (Binance -> Bybit -> OKX). */
+async function fetchSpotPrice(
+  sym: Sym,
+): Promise<{ price: number; source: Source; startedMs: number } | null> {
+  const startedMs = Date.now();
+  for (const host of ["https://api.binance.com", "https://data-api.binance.vision"]) {
+    try {
+      const raw = (await fetchJson(
+        `${host}/api/v3/ticker/price?symbol=${sym}USDT`,
+        4000,
+      )) as { price?: unknown };
+      const price = num(raw.price);
+      if (price > 0) return { price, source: "binance", startedMs };
+    } catch {
+      // next source
+    }
+  }
+  try {
+    const raw = (await fetchJson(
+      `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${sym}USDT`,
+      4000,
+    )) as { result?: { list?: Record<string, unknown>[] } };
+    const price = num(raw.result?.list?.[0]?.lastPrice);
+    if (price > 0) return { price, source: "bybit", startedMs };
+  } catch {
+    // next source
+  }
+  try {
+    const raw = (await fetchJson(
+      `https://www.okx.com/api/v5/market/ticker?instId=${sym}-USDT`,
+      4000,
+    )) as { data?: Record<string, unknown>[] };
+    const price = num(raw.data?.[0]?.last);
+    if (price > 0) return { price, source: "okx", startedMs };
+  } catch {
+    // no source reachable
+  }
+  return null;
+}
+
+/**
+ * Whole-position market close shared by manual 一键平仓 and profit
+ * triggers. Claims the position with a status-guarded update so a
+ * manual close and a trigger firing in the same moment can never both
+ * pay out. Review capture is scheduled async; the fill itself is
+ * persisted before this returns. Returns null when the position was
+ * already closed/liquidated by someone else.
+ */
+async function closePositionCore(
+  ctx: Ctx,
+  positionId: number,
+  refPrice: number,
+  fillMs: number,
+  market: Market,
+  note: string,
+  billLabel: string,
+  keepRuleId?: number,
+): Promise<{ exec: number; netPnl: number } | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.futuresPositions)
+    .where(eq(schema.futuresPositions.id, positionId));
+  const pos = rows[0];
+  if (!pos || pos.status !== "open") return null;
+  const sym = pos.symbol as Sym;
+  const dir = dirSign(pos.side);
+  const exec = roundPrice(
+    sym,
+    pos.side === "long"
+      ? refPrice * (1 - SLIPPAGE_RATE)
+      : refPrice * (1 + SLIPPAGE_RATE),
+  );
+  const closeFee = money(pos.qty * exec * FUTURES_FEE_RATE);
+  const grossExec = dir * (exec - pos.entryPrice) * pos.qty;
+  const payout = Math.max(0, money(effMargin(pos) + grossExec - closeFee));
+  const grossRef = money(dir * (refPrice - pos.refEntryPrice) * pos.qty);
+  const closeSlippage = money(Math.abs(refPrice - exec) * pos.qty);
+  const netPnl = money(payout - pos.margin - pos.openFee);
+  // Claim first: only the caller that flips open -> closed pays out.
+  const claimed = await db
+    .update(schema.futuresPositions)
+    .set({
+      status: "closed", closePrice: exec, closeFee,
+      grossPnl: grossRef, netPnl, closedMs: fillMs,
+    })
+    .where(
+      and(
+        eq(schema.futuresPositions.id, pos.id),
+        eq(schema.futuresPositions.status, "open"),
+      ),
+    )
+    .returning();
+  if (claimed.length === 0) return null;
+  const account = await ensureAccount(ctx);
+  account.cash = money(account.cash + payout);
+  await saveCash(ctx, account.cash);
+  await db.insert(schema.orders).values({
+    market: "futures", symbol: sym, side: pos.side, type: "market",
+    limitPrice: null, refPrice, qty: pos.qty,
+    amountUsdt: money(pos.qty * exec),
+    leverage: pos.leverage, margin: pos.margin, status: "filled",
+    fillPrice: exec, fee: money(pos.openFee + closeFee),
+    slippageCost: money(pos.openSlippage + closeSlippage),
+    grossPnl: grossRef, fundingTotal: money(pos.fundingPaid),
+    netPnl, positionId: pos.id, note,
+    createdMs: fillMs, filledMs: fillMs,
+  });
+  await insertBill(ctx, {
+    kind: "futures_close", symbol: sym,
+    description: `${sym} 永续${billLabel} ${pos.side === "long" ? "多" : "空"} ${pos.leverage}倍 @ ${exec}`,
+    // Event-based ledger entry (see the manual close history): only
+    // this close's own fee and slippage, so bill nets stay additive.
+    grossPnl: grossRef, fee: closeFee,
+    slippage: closeSlippage,
+    funding: 0, net: money(grossRef - closeFee - closeSlippage),
+  });
+  await cancelProfitRulesForPosition(ctx, pos.id, "manual_close", keepRuleId);
+  const stClose = await buildState(ctx, market, {
+    forceTrade: true,
+    tradeMs: fillMs,
+  });
+  scheduleReview("futures close", async () => {
+    await updateExcursion(ctx, pos, [{ t: fillMs, price: refPrice }]);
+    await recordReviewClose(ctx, market, pos, {
+      status: "closed",
+      closeMs: fillMs,
+      closePrice: exec,
+      closeRefPrice: refPrice,
+      equity: stClose.account.totalEquity,
+      grossPnl: grossRef,
+      netPnl,
+    });
+  });
+  return { exec, netPnl };
+}
+
+/** Cancels active rules for a position (manual close / liquidation). */
+async function cancelProfitRulesForPosition(
+  ctx: Ctx,
+  positionId: number,
+  reason: string,
+  keepRuleId?: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  const active = await db
+    .select()
+    .from(schema.profitTriggerRules)
+    .where(
+      and(
+        eq(schema.profitTriggerRules.positionId, positionId),
+        eq(schema.profitTriggerRules.status, "active"),
+      ),
+    );
+  for (const rule of active) {
+    if (keepRuleId != null && rule.id === keepRuleId) continue;
+    await db
+      .update(schema.profitTriggerRules)
+      .set({
+        status: "cancelled", cancelledMs: now,
+        cancelReason: reason, updatedMs: now,
+      })
+      .where(
+        and(
+          eq(schema.profitTriggerRules.id, rule.id),
+          eq(schema.profitTriggerRules.status, "active"),
+        ),
+      );
+  }
+}
+
+/** Persists one watcher check onto the rule row + capped check log. */
+async function recordProfitCheck(
+  ctx: Ctx,
+  rule: ProfitRule,
+  entry: ProfitCheckEntry,
+  patch: Partial<ProfitRule> = {},
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const current = (
+    await db
+      .select({ checkLog: schema.profitTriggerRules.checkLog })
+      .from(schema.profitTriggerRules)
+      .where(eq(schema.profitTriggerRules.id, rule.id))
+  )[0];
+  const log = [
+    ...parseCheckLog(current?.checkLog ?? rule.checkLog),
+    entry,
+  ].slice(-PROFIT_CHECK_LOG_MAX);
+  const fields: Partial<ProfitRule> = {
+    ...patch,
+    lastCheckedMs: entry.t,
+    lastCheckNote: entry.note,
+    checkLog: JSON.stringify(log),
+    updatedMs: entry.t,
+  };
+  if (entry.price != null) fields.lastPrice = entry.price;
+  if (entry.estNetPnl != null) fields.lastEstNetPnl = entry.estNetPnl;
+  if (entry.marketAgeMs != null) fields.lastMarketAgeMs = entry.marketAgeMs;
+  await db
+    .update(schema.profitTriggerRules)
+    .set(fields)
+    .where(eq(schema.profitTriggerRules.id, rule.id));
+  Object.assign(rule, fields);
+}
+
+/** Executes a triggered rule: whole-position close, then mark rule. */
+async function executeProfitTrigger(
+  ctx: Ctx,
+  rule: ProfitRule,
+  pos: Pos,
+  refPrice: number,
+  fillMs: number,
+  via: string,
+): Promise<void> {
+  const sym = pos.symbol as Sym;
+  const market =
+    (await getMarket().catch(() => null)) ??
+    ({
+      source: "binance",
+      tickers: new Map([
+        [sym, {
+          price: refPrice, changePct: 0, high: refPrice,
+          low: refPrice, volumeQuote: 0,
+        }],
+      ]),
+      funding: new Map(),
+      nextFundingMs: 0,
+      fetchedMs: Date.now(),
+    } satisfies Market);
+  const result = await closePositionCore(
+    ctx,
+    pos.id,
+    refPrice,
+    fillMs,
+    market,
+    `盈利触发自动全平（净盈利≥${rule.targetNetPnl} USDT，${via}）`,
+    "盈利触发全平",
+    rule.id,
+  );
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  if (!result) {
+    // Someone else closed it first; that path cancels the rule. If it
+    // is somehow still active, retire it here.
+    await cancelProfitRulesForPosition(ctx, pos.id, "position_closed");
+    return;
+  }
+  await db
+    .update(schema.profitTriggerRules)
+    .set({
+      status: "triggered",
+      triggeredMs: now,
+      triggeredPrice: result.exec,
+      triggeredNetPnl: result.netPnl,
+      updatedMs: now,
+    })
+    .where(
+      and(
+        eq(schema.profitTriggerRules.id, rule.id),
+        eq(schema.profitTriggerRules.status, "active"),
+      ),
+    );
+  await recordProfitCheck(ctx, rule, {
+    t: now,
+    price: refPrice,
+    estNetPnl: result.netPnl,
+    marketAgeMs: 0,
+    note: `已触发整仓全平（${via}）@ ${result.exec}，净盈亏 ${result.netPnl >= 0 ? "+" : ""}${result.netPnl.toFixed(2)} USDT`,
+  });
+  ctx.invalidateQueries();
+}
+
+/**
+ * One live sample check. A quote older than MARKET_STALE_MS (or no
+ * quote at all) never triggers; the check is still logged with the
+ * quote age so a silent watcher is distinguishable from a dead one.
+ */
+// One check at a time per rule: the creation-time sample and a watcher
+// tick must not race each other into double execution / log clobber.
+const profitCheckInFlight = new Set<number>();
+
+async function checkProfitRuleSample(
+  ctx: Ctx,
+  rule: ProfitRule,
+  pos: Pos,
+): Promise<void> {
+  if (profitCheckInFlight.has(rule.id)) return;
+  profitCheckInFlight.add(rule.id);
+  try {
+    await checkProfitRuleSampleInner(ctx, rule, pos);
+  } finally {
+    profitCheckInFlight.delete(rule.id);
+  }
+}
+
+async function checkProfitRuleSampleInner(
+  ctx: Ctx,
+  rule: ProfitRule,
+  pos: Pos,
+): Promise<void> {
+  const sym = pos.symbol as Sym;
+  const got = await fetchSpotPrice(sym);
+  const now = Date.now();
+  if (!got) {
+    await recordProfitCheck(ctx, rule, {
+      t: now, price: null, estNetPnl: null,
+      marketAgeMs:
+        rule.lastCheckedMs > 0 ? now - rule.lastCheckedMs : null,
+      note: "行情获取失败，本次未触发",
+    });
+    return;
+  }
+  // Conservative quote age: the price is at most this old (request
+  // start to now); a slow source can therefore never sneak a stale
+  // price past the 15s guard.
+  const ageMs = now - got.startedMs;
+  const est = estNetPnlAt(pos, got.price);
+  const triggerPrice = profitTriggerPrice(pos, rule.targetNetPnl);
+  if (ageMs > MARKET_STALE_MS) {
+    await recordProfitCheck(
+      ctx, rule,
+      {
+        t: now, price: got.price, estNetPnl: est, marketAgeMs: ageMs,
+        note: `行情过期（${(ageMs / 1000).toFixed(1)} 秒），未触发`,
+      },
+      { triggerPrice },
+    );
+    return;
+  }
+  await recordProfitCheck(
+    ctx, rule,
+    {
+      t: now, price: got.price, estNetPnl: est, marketAgeMs: ageMs,
+      note:
+        est >= rule.targetNetPnl
+          ? "采样达到目标，触发全平"
+          : `采样检查（${got.source}），未达目标`,
+    },
+    { triggerPrice },
+  );
+  if (est >= rule.targetNetPnl) {
+    await executeProfitTrigger(ctx, rule, pos, got.price, now, "实时采样");
+  }
+}
+
+/**
+ * Once-a-minute 1m candle extreme back-check: catches a needle that
+ * pierced the trigger price between samples or in the 20s sampling
+ * gap and snapped back. Fills at the trigger price. Only candles
+ * starting after the creation minute are examined (the creation
+ * minute's extreme may predate the rule), the current partial candle
+ * is checked but not cursor-advanced (its remainder is re-examined
+ * once complete), and nothing older than the lookback window fills.
+ */
+async function checkProfitRuleCandles(
+  ctx: Ctx,
+  rule: ProfitRule,
+  pos: Pos,
+): Promise<void> {
+  if (profitCheckInFlight.has(rule.id)) return;
+  profitCheckInFlight.add(rule.id);
+  try {
+    await checkProfitRuleCandlesInner(ctx, rule, pos);
+  } finally {
+    profitCheckInFlight.delete(rule.id);
+  }
+}
+
+async function checkProfitRuleCandlesInner(
+  ctx: Ctx,
+  rule: ProfitRule,
+  pos: Pos,
+): Promise<void> {
+  const sym = pos.symbol as Sym;
+  const startedMs = Date.now();
+  const got = await getCandles(sym, "1m", 20);
+  const now = Date.now();
+  if (!got) {
+    await recordProfitCheck(
+      ctx, rule,
+      {
+        t: now, price: null, estNetPnl: null, marketAgeMs: null,
+        note: "K线补查失败（行情源不可用），本次未触发",
+      },
+      { lastCandleCheckMs: now },
+    );
+    return;
+  }
+  const currentMinuteT = floorMs(now, MINUTE_MS);
+  const lookbackStart = now - PROFIT_CANDLE_LOOKBACK_MS;
+  const triggerPrice = profitTriggerPrice(pos, rule.targetNetPnl);
+  const candles = [...got.candles].sort((a, b) => a.t - b.t);
+  let cursor = rule.lastCandleT;
+  let hit: { candle: Candle; extreme: number; est: number } | null = null;
+  let bestEst: number | null = null;
+  let bestExtreme: number | null = null;
+  for (const cd of candles) {
+    if (cd.t <= rule.lastCandleT) continue; // examined / creation minute
+    if (cd.t < lookbackStart) {
+      if (cd.t < currentMinuteT) cursor = Math.max(cursor, cd.t);
+      continue;
+    }
+    const extreme = pos.side === "long" ? cd.h : cd.l;
+    const est = estNetPnlAt(pos, extreme);
+    if (bestEst == null || est > bestEst) {
+      bestEst = est;
+      bestExtreme = extreme;
+    }
+    if (!hit && est >= rule.targetNetPnl) hit = { candle: cd, extreme, est };
+    if (cd.t < currentMinuteT) cursor = Math.max(cursor, cd.t);
+    if (hit) break;
+  }
+  await recordProfitCheck(
+    ctx, rule,
+    {
+      t: now, price: bestExtreme, estNetPnl: bestEst,
+      marketAgeMs: now - startedMs,
+      note: hit
+        ? "K线极值补查达到目标，触发全平"
+        : bestEst == null
+          ? "K线极值补查（创建当分钟不追溯），未达目标"
+          : "K线极值补查，未达目标",
+    },
+    { triggerPrice, lastCandleT: cursor, lastCandleCheckMs: now },
+  );
+  if (hit) {
+    const fillMs =
+      hit.candle.t < currentMinuteT ? hit.candle.t + MINUTE_MS : now;
+    await executeProfitTrigger(
+      ctx, rule, pos, triggerPrice, fillMs, "K线极值补查",
+    );
+  }
+}
+
+let profitWatcherCtx: Ctx | null = null;
+let profitWatcherTimer: ReturnType<typeof setInterval> | null = null;
+let profitWatcherBusy = false;
+
+async function profitWatcherTick(): Promise<void> {
+  const ctx = profitWatcherCtx;
+  if (!ctx || profitWatcherBusy) return;
+  profitWatcherBusy = true;
+  try {
+    const db = ctx.db<typeof schema>();
+    const rules = await db
+      .select()
+      .from(schema.profitTriggerRules)
+      .where(eq(schema.profitTriggerRules.status, "active"))
+      .orderBy(asc(schema.profitTriggerRules.id));
+    if (rules.length === 0) return;
+    const now = Date.now();
+    const secInMinute = Math.floor(now / 1000) % 60;
+    for (const rule of rules) {
+      const pos = (
+        await db
+          .select()
+          .from(schema.futuresPositions)
+          .where(eq(schema.futuresPositions.id, rule.positionId))
+      )[0];
+      if (!pos || pos.status !== "open") {
+        await cancelProfitRulesForPosition(
+          ctx, rule.positionId, "position_closed",
+        );
+        continue;
+      }
+      if (secInMinute < PROFIT_WATCH_WINDOW_SEC) {
+        await checkProfitRuleSample(ctx, rule, pos);
+      } else if (
+        floorMs(rule.lastCandleCheckMs, MINUTE_MS) <
+        floorMs(now, MINUTE_MS)
+      ) {
+        await checkProfitRuleCandles(ctx, rule, pos);
+      }
+    }
+  } catch (e) {
+    console.error("profit trigger watcher failed", e);
+  } finally {
+    profitWatcherBusy = false;
+  }
+}
+
+/** Starts the in-process watcher once; safe to call from any action. */
+function ensureProfitWatcher(ctx: Ctx): void {
+  profitWatcherCtx = ctx;
+  if (profitWatcherTimer) return;
+  profitWatcherTimer = setInterval(() => {
+    void profitWatcherTick();
+  }, PROFIT_WATCH_INTERVAL_MS);
+  const timer = profitWatcherTimer as unknown as {
+    unref?: () => void;
+  };
+  timer.unref?.();
 }
 
 const indicatorsZ = z
@@ -2686,7 +3481,7 @@ async function ensureReviewTimeline(
     meta.postDueMs != null && now >= meta.postDueMs && !meta.postComplete;
   if (!meta.complete && (postDue || now - review.timelineSyncedMs > MINUTE_MS)) {
     const market = await getMarket().catch(() => null);
-    await safely("timeline ensure", () =>
+    await enqueueReview("timeline ensure", () =>
       syncReviewTimeline(ctx, review, { market, force: postDue }),
     );
     const db = ctx.db<typeof schema>();
@@ -2751,7 +3546,8 @@ export const Actions = {
     request: z.object({}),
     response: stateResponse,
     async handler(ctx): Promise<StateOut> {
-      const market = await getMarket();
+      ensureProfitWatcher(ctx);
+      const market = await getMarket({ force: true });
       if (market) {
         await runSettlement(ctx, market, { maintainTimelines: true });
       }
@@ -2824,7 +3620,8 @@ export const Actions = {
     async handler(ctx, args): Promise<OkOut> {
       const db = ctx.db<typeof schema>();
       const market = await freshMarketOrThrow();
-      await runSettlement(ctx, market);
+      ensureProfitWatcher(ctx);
+      await runSettlement(ctx, market, { deferReviewWork: true });
       const account = await ensureAccount(ctx);
       const sym = args.symbol;
       const ticker = market.tickers.get(sym);
@@ -2864,7 +3661,7 @@ export const Actions = {
           grossPnl: 0, fee, slippage, funding: 0, net: money(-fee - slippage),
         });
         const stBuy = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
-        await safely("spot buy", () =>
+        scheduleReview("spot buy", () =>
           recordReviewOpen(ctx, market, {
             kind: "spot", symbol: sym, side: "buy", leverage: null,
             qty, margin: null, positionId: null, status: "filled",
@@ -2949,7 +3746,7 @@ export const Actions = {
           grossPnl: gross, fee, slippage, funding: 0, net,
         });
         const stSell = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
-        await safely("spot sell", () =>
+        scheduleReview("spot sell", () =>
           recordReviewOpen(ctx, market, {
             kind: "spot", symbol: sym, side: "sell", leverage: null,
             qty: sellQty, margin: null, positionId: null, status: "filled",
@@ -3001,7 +3798,8 @@ export const Actions = {
     async handler(ctx, args): Promise<OkOut> {
       const db = ctx.db<typeof schema>();
       const market = await freshMarketOrThrow();
-      await runSettlement(ctx, market);
+      ensureProfitWatcher(ctx);
+      await runSettlement(ctx, market, { deferReviewWork: true });
       const account = await ensureAccount(ctx);
       const sym = args.symbol;
       const ticker = market.tickers.get(sym);
@@ -3055,7 +3853,7 @@ export const Actions = {
         });
         const stOpen = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
         if (pos) {
-          await safely("futures open", () =>
+          scheduleReview("futures open", () =>
             recordReviewOpen(ctx, market, {
               kind: "futures", symbol: sym, side: args.side,
               leverage: lev, qty, margin, positionId: pos.id,
@@ -3114,8 +3912,8 @@ export const Actions = {
     async handler(ctx, args): Promise<OkOut> {
       const db = ctx.db<typeof schema>();
       const market = await freshMarketOrThrow();
-      await runSettlement(ctx, market);
-      const account = await ensureAccount(ctx);
+      ensureProfitWatcher(ctx);
+      await runSettlement(ctx, market, { deferReviewWork: true });
       const rows = await db
         .select()
         .from(schema.futuresPositions)
@@ -3126,69 +3924,90 @@ export const Actions = {
       const sym = pos.symbol as Sym;
       const ticker = market.tickers.get(sym);
       if (!ticker) throw new Error("该币种行情暂时不可用");
-      const ref = ticker.price;
-      const now = Date.now();
-      const dir = dirSign(pos.side);
-      const exec = roundPrice(
-        sym,
-        pos.side === "long" ? ref * (1 - SLIPPAGE_RATE) : ref * (1 + SLIPPAGE_RATE),
+      // Shared whole-position close: persists the fill, cancels any
+      // profit-trigger rule on this position, and schedules the
+      // review capture async so the close returns immediately.
+      const result = await closePositionCore(
+        ctx, pos.id, ticker.price, Date.now(), market,
+        "手动平仓", "平仓",
       );
-      const closeFee = money(pos.qty * exec * FUTURES_FEE_RATE);
-      const grossExec = dir * (exec - pos.entryPrice) * pos.qty;
-      const payout = Math.max(0, money(effMargin(pos) + grossExec - closeFee));
-      const grossRef = money(dir * (ref - pos.refEntryPrice) * pos.qty);
-      const closeSlippage = money(Math.abs(ref - exec) * pos.qty);
-      const netPnl = money(payout - pos.margin - pos.openFee);
-      account.cash = money(account.cash + payout);
-      await saveCash(ctx, account.cash);
-      await db
-        .update(schema.futuresPositions)
-        .set({
-          status: "closed", closePrice: exec, closeFee,
-          grossPnl: grossRef, netPnl, closedMs: now,
-        })
-        .where(eq(schema.futuresPositions.id, pos.id));
-      await db.insert(schema.orders).values({
-        market: "futures", symbol: sym, side: pos.side, type: "market",
-        limitPrice: null, refPrice: ref, qty: pos.qty,
-        amountUsdt: money(pos.qty * exec),
-        leverage: pos.leverage, margin: pos.margin, status: "filled",
-        fillPrice: exec, fee: money(pos.openFee + closeFee),
-        slippageCost: money(pos.openSlippage + closeSlippage),
-        grossPnl: grossRef, fundingTotal: money(pos.fundingPaid),
-        netPnl, positionId: pos.id, note: "手动平仓",
-        createdMs: now, filledMs: now,
-      });
-      await insertBill(ctx, {
-        kind: "futures_close", symbol: sym,
-        description: `${sym} 永续平仓 ${pos.side === "long" ? "多" : "空"} ${pos.leverage}倍 @ ${exec}`,
-        // Event-based ledger entry: only this close's own fee and slippage.
-        // The open fee/slippage sit on the futures_open bill and funding on
-        // its own funding bills, so all bill nets sum to the equity change
-        // with nothing counted twice. (The close ORDER row still carries
-        // the position's cumulative totals.)
-        grossPnl: grossRef, fee: closeFee,
-        slippage: closeSlippage,
-        funding: 0, net: money(grossRef - closeFee - closeSlippage),
-      });
-      const stClose = await buildState(ctx, market, { forceTrade: true, tradeMs: now });
-      await safely("futures close", async () => {
-        await updateExcursion(ctx, pos, [{ t: now, price: ref }]);
-        await recordReviewClose(ctx, market, pos, {
-          status: "closed",
-          closeMs: now,
-          closePrice: exec,
-          closeRefPrice: ref,
-          equity: stClose.account.totalEquity,
-          grossPnl: grossRef,
-          netPnl,
-        });
-      });
+      if (!result) throw new Error("仓位不存在、已平仓或已爆仓");
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `已平仓 @ ${exec}，净盈亏 ${netPnl >= 0 ? "+" : ""}${netPnl.toFixed(2)} USDT`,
+        message: `已平仓 @ ${result.exec}，净盈亏 ${result.netPnl >= 0 ? "+" : ""}${result.netPnl.toFixed(2)} USDT`,
       };
+    },
+  }),
+
+  closePositionPartial: defineAction({
+    description: "部分平仓：按比例平掉合约仓位的一部分，剩余仓位继续持有；比例接近100%时整仓全平。",
+    request: z.object({
+      positionId: z.number().int().positive(),
+      ratio: z.number().gt(0).lte(1),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<OkOut> {
+      const db = ctx.db<typeof schema>();
+      const market = await freshMarketOrThrow();
+      ensureProfitWatcher(ctx);
+      await runSettlement(ctx, market, { deferReviewWork: true });
+      const rows = await db.select().from(schema.futuresPositions)
+        .where(eq(schema.futuresPositions.id, args.positionId));
+      const pos = rows[0];
+      if (!pos || pos.status !== "open") throw new Error("仓位不存在、已平仓或已爆仓");
+      const sym = pos.symbol as Sym;
+      const ticker = market.tickers.get(sym);
+      if (!ticker) throw new Error("该币种行情暂时不可用");
+      const fillMs = Date.now();
+      if (args.ratio >= 0.999) {
+        const result = await closePositionCore(ctx, pos.id, ticker.price, fillMs, market, "手动平仓", "平仓");
+        if (!result) throw new Error("仓位不存在、已平仓或已爆仓");
+        ctx.invalidateQueries();
+        return { ok: true, message: `已整仓平仓 @ ${result.exec}，净盈亏 ${result.netPnl >= 0 ? "+" : ""}${result.netPnl.toFixed(2)} USDT` };
+      }
+      const r = args.ratio;
+      const dir = dirSign(pos.side);
+      const exec = roundPrice(sym, pos.side === "long" ? ticker.price * (1 - SLIPPAGE_RATE) : ticker.price * (1 + SLIPPAGE_RATE));
+      const closeQty = pos.qty * r;
+      const closeFee = money(closeQty * exec * FUTURES_FEE_RATE);
+      const grossExec = dir * (exec - pos.entryPrice) * closeQty;
+      const marginShare = money(pos.margin * r);
+      const effShare = money(effMargin(pos) * r);
+      const payout = Math.max(0, money(effShare + grossExec - closeFee));
+      const grossRef = money(dir * (ticker.price - pos.refEntryPrice) * closeQty);
+      const closeSlippage = money(Math.abs(ticker.price - exec) * closeQty);
+      const netPnl = money(payout - marginShare - pos.openFee * r);
+      const claimed = await db.update(schema.futuresPositions).set({
+        qty: pos.qty - closeQty,
+        margin: money(pos.margin - marginShare),
+        openFee: money(pos.openFee * (1 - r)),
+        openSlippage: money(pos.openSlippage * (1 - r)),
+        fundingPaid: money(pos.fundingPaid * (1 - r)),
+      }).where(and(eq(schema.futuresPositions.id, pos.id), eq(schema.futuresPositions.status, "open"), eq(schema.futuresPositions.qty, pos.qty))).returning();
+      if (claimed.length === 0) throw new Error("仓位状态已变化，请刷新后重试");
+      const account = await ensureAccount(ctx);
+      account.cash = money(account.cash + payout);
+      await saveCash(ctx, account.cash);
+      await db.insert(schema.orders).values({
+        market: "futures", symbol: sym, side: pos.side, type: "market",
+        limitPrice: null, refPrice: ticker.price, qty: closeQty,
+        amountUsdt: money(closeQty * exec), leverage: pos.leverage,
+        margin: marginShare, status: "filled", fillPrice: exec,
+        fee: money(pos.openFee * r + closeFee),
+        slippageCost: money(pos.openSlippage * r + closeSlippage),
+        grossPnl: grossRef, fundingTotal: money(pos.fundingPaid * r),
+        netPnl, positionId: pos.id, note: `部分平仓${Math.round(r * 100)}%`,
+        createdMs: fillMs, filledMs: fillMs,
+      });
+      await insertBill(ctx, {
+        kind: "futures_close", symbol: sym,
+        description: `${sym} 永续部分平仓${Math.round(r * 100)}% ${pos.side === "long" ? "多" : "空"} ${pos.leverage}倍 @ ${exec}`,
+        grossPnl: grossRef, fee: closeFee, slippage: closeSlippage,
+        funding: 0, net: money(grossRef - closeFee - closeSlippage),
+      });
+      ctx.invalidateQueries();
+      return { ok: true, message: `已部分平仓${Math.round(r * 100)}% @ ${exec}，净盈亏 ${netPnl >= 0 ? "+" : ""}${netPnl.toFixed(2)} USDT，剩余仓位继续持有` };
     },
   }),
 
@@ -3271,6 +4090,7 @@ export const Actions = {
         equityCurve: JSON.stringify(archivedCurve),
       });
       await db.delete(schema.orders);
+      await db.delete(schema.profitTriggerRules);
       await db.delete(schema.futuresPositions);
       await db.delete(schema.spotHoldings);
       await db.delete(schema.bills);
@@ -3536,6 +4356,133 @@ export const Actions = {
     },
   }),
 
+  createProfitTrigger: defineAction({
+    description:
+      "为单个合约持仓挂盈利触发自动全平规则：预估净盈利（扣开/平手续费、滑点与已付资金费）达到目标 USDT 时整仓市价全平，绝不部分平仓。服务端每分钟 40 秒盯盘窗内 2 秒采样 + 1 分钟 K 线极值补查，关页面仍生效；同一仓位已有规则时新规则替换旧规则。",
+    request: z.object({
+      positionId: z.number().int().positive(),
+      targetNetPnl: z.number().positive().max(100_000_000),
+    }),
+    response: z.object({
+      ok: z.literal(true), message: z.string(), rule: profitTriggerZ,
+    }),
+    async handler(ctx, args) {
+      ensureProfitWatcher(ctx);
+      const db = ctx.db<typeof schema>();
+      const pos = (
+        await db
+          .select()
+          .from(schema.futuresPositions)
+          .where(eq(schema.futuresPositions.id, args.positionId))
+      )[0];
+      if (!pos || pos.status !== "open")
+        throw new Error("仓位不存在、已平仓或已爆仓，无法挂盈利触发规则");
+      const target = money(args.targetNetPnl);
+      if (target <= 0) throw new Error("目标净盈利必须大于 0 USDT");
+      const now = Date.now();
+      await cancelProfitRulesForPosition(ctx, pos.id, "replaced");
+      const inserted = await db
+        .insert(schema.profitTriggerRules)
+        .values({
+          positionId: pos.id,
+          symbol: pos.symbol,
+          side: pos.side,
+          targetNetPnl: target,
+          triggerPrice: profitTriggerPrice(pos, target),
+          status: "active",
+          createdMs: now,
+          updatedMs: now,
+          // Seed the candle cursor at the creation minute: extremes
+          // from before the rule existed never retroactively fill it.
+          lastCandleT: floorMs(now, MINUTE_MS),
+        })
+        .returning();
+      const rule = inserted[0];
+      if (!rule) throw new Error("盈利触发规则创建失败，请重试");
+      ctx.invalidateQueries();
+      // Immediate first sample (not blocking the response): if the
+      // target is already met, the position closes right away instead
+      // of waiting for the next watch window.
+      void checkProfitRuleSample(ctx, rule, pos).catch((e) =>
+        console.error("profit trigger initial check failed", e),
+      );
+      return {
+        ok: true as const,
+        message: `已挂盈利触发：${pos.symbol} 净盈利 ≥ ${target.toFixed(2)} USDT 时整仓全平（触发价约 ${rule.triggerPrice}）`,
+        rule: profitTriggerOut(rule),
+      };
+    },
+  }),
+
+  cancelProfitTrigger: defineAction({
+    description:
+      "取消盈利触发自动全平规则：传 ruleId 取消指定规则，或传 positionId 取消该仓位生效中的规则。",
+    request: z
+      .object({
+        ruleId: z.number().int().positive().optional(),
+        positionId: z.number().int().positive().optional(),
+      })
+      .refine((v) => v.ruleId != null || v.positionId != null, {
+        message: "请提供 ruleId 或 positionId",
+      }),
+    response: z.object({
+      ok: z.literal(true), message: z.string(), rule: profitTriggerZ,
+    }),
+    async handler(ctx, args) {
+      ensureProfitWatcher(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.profitTriggerRules)
+        .where(
+          and(
+            eq(schema.profitTriggerRules.status, "active"),
+            args.ruleId != null
+              ? eq(schema.profitTriggerRules.id, args.ruleId)
+              : eq(
+                  schema.profitTriggerRules.positionId,
+                  args.positionId ?? -1,
+                ),
+          ),
+        )
+        .orderBy(desc(schema.profitTriggerRules.id));
+      const rule = rows[0];
+      if (!rule) throw new Error("没有生效中的盈利触发规则");
+      const now = Date.now();
+      const updated = await db
+        .update(schema.profitTriggerRules)
+        .set({
+          status: "cancelled", cancelledMs: now,
+          cancelReason: "user", updatedMs: now,
+        })
+        .where(
+          and(
+            eq(schema.profitTriggerRules.id, rule.id),
+            eq(schema.profitTriggerRules.status, "active"),
+          ),
+        )
+        .returning();
+      const out = updated[0] ?? rule;
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        message: `已取消盈利触发规则（${out.symbol} 净盈利 ≥ ${out.targetNetPnl.toFixed(2)} USDT）`,
+        rule: profitTriggerOut(out),
+      };
+    },
+  }),
+
+  getProfitTriggers: defineAction({
+    description:
+      "盈利触发规则状态：全部生效中规则 + 最近结束的规则，含触发价、上次检查时间/价格/预估净盈利/行情年龄与最近检查日志。refresh 返回的 profitTriggers 字段为同一数据。",
+    request: z.object({}),
+    response: z.object({ rules: z.array(profitTriggerZ) }),
+    async handler(ctx) {
+      ensureProfitWatcher(ctx);
+      return { rules: await loadProfitTriggers(ctx) };
+    },
+  }),
+
   settleCheck: defineAction({
     description:
       "定时结算检查：对未平仓仓位与挂单补做资金费结算、挂单成交判定和爆仓判定，并维护复盘时间轴（追加持仓分钟线、补全平仓后 4 小时、回填旧交易、90 天分钟线降级为 15 分钟线），每小时由定时任务调用。",
@@ -3548,6 +4495,7 @@ export const Actions = {
       checkedAtMs: z.number(),
     }),
     async handler(ctx) {
+      ensureProfitWatcher(ctx);
       const market = await getMarket();
       if (!market) {
         return {

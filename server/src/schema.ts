@@ -219,3 +219,51 @@ export const tradeTimelineCandles = sqliteTable("trade_timeline_candles", {
   upnl: real("upnl"),
   source: text("source").notNull().default(""),
 });
+
+// Profit-trigger auto-close rules (futures only): when the position's
+// estimated net PnL (after open/close fees, slippage and funding) reaches
+// targetNetPnl, the WHOLE position is closed at market — never partially.
+// One active rule per position (creating a new one replaces the old).
+// The server watcher samples the price every 2s inside a 40s window each
+// minute and back-checks 1m candle extremes once a minute, so the rule
+// keeps working with the page closed; checkLog keeps the most recent
+// checks (JSON array of { t, price, estNetPnl, marketAgeMs, note }) so
+// the UI can show exactly when it last looked and what it saw. Rows are
+// local-only like everything else and are wiped on account reset.
+export const profitTriggerRules = sqliteTable("profit_trigger_rules", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  positionId: integer("position_id").notNull(),
+  symbol: text("symbol").notNull(),
+  side: text("side", { enum: ["long", "short"] }).notNull(),
+  // Net-profit target in USDT; trigger when estimated net PnL >= this.
+  targetNetPnl: real("target_net_pnl").notNull(),
+  // Reference price at which estimated net PnL equals the target,
+  // recomputed on every check (funding moves it); null until first check.
+  triggerPrice: real("trigger_price"),
+  status: text("status", {
+    enum: ["active", "triggered", "cancelled"],
+  }).notNull(),
+  createdMs: integer("created_ms").notNull(),
+  updatedMs: integer("updated_ms").notNull(),
+  // Last watcher check: when, the price it saw, the estimated net PnL
+  // at that price, and how old that quote was (ms). lastCheckNote says
+  // what kind of check it was / why it did not trigger.
+  lastCheckedMs: integer("last_checked_ms").notNull().default(0),
+  lastPrice: real("last_price"),
+  lastEstNetPnl: real("last_est_net_pnl"),
+  lastMarketAgeMs: integer("last_market_age_ms"),
+  lastCheckNote: text("last_check_note").notNull().default(""),
+  // JSON array, most recent last, capped server-side.
+  checkLog: text("check_log").notNull().default("[]"),
+  // 1m-candle back-check cursor: start ms of the last completed candle
+  // already examined for a needle through the trigger price. Seeded to
+  // the creation minute so pre-creation extremes are never retroactive.
+  lastCandleT: integer("last_candle_t").notNull().default(0),
+  lastCandleCheckMs: integer("last_candle_check_ms").notNull().default(0),
+  triggeredMs: integer("triggered_ms"),
+  triggeredPrice: real("triggered_price"),
+  triggeredNetPnl: real("triggered_net_pnl"),
+  cancelledMs: integer("cancelled_ms"),
+  // manual_close | liquidated | position_closed | replaced | user
+  cancelReason: text("cancel_reason").notNull().default(""),
+});
